@@ -20,7 +20,7 @@ PARENTS_PATH = INDEX_DIR / "parents.json"
 EMBEDDINGS_PATH = INDEX_DIR / "embeddings.npz"
 MANIFEST_PATH = INDEX_DIR / "manifest.json"
 
-DEFAULT_CHAT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_CHAT_MODEL = "gemini-3.5-flash"
 DEFAULT_EMBED_MODEL = "gemini-embedding-001"
 
 CHUNK_MAX_CHARS = 1100
