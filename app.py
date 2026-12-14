@@ -225,18 +225,8 @@ def main() -> None:
                 )
                 effective_key = ""
 
-        model_options = list_available_chat_models(effective_key)
-        default_idx = (
-            model_options.index(DEFAULT_CHAT_MODEL)
-            if DEFAULT_CHAT_MODEL in model_options
-            else 0
-        )
-        chat_model = st.selectbox(
-            "답변 생성 모델",
-            options=model_options,
-            index=default_idx,
-            help="입력하신 API 키에서 사용 가능한 Gemini 모델을 자동으로 불러옵니다.",
-        )
+        chat_model = DEFAULT_CHAT_MODEL
+        st.caption(f"🤖 답변 생성 모델: `{chat_model}` (고정)")
         top_k = st.slider("참고 약관 조항 수 (Top-K)", min_value=4, max_value=12, value=8)
 
         use_rerank = st.checkbox(
