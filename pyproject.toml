@@ -1,0 +1,13 @@
+[project]
+name = "kyobo-policy-rag"
+version = "0.1.0"
+description = "생명보험사 약관 RAG 파이프라인 및 Gemini 기반 질의응답 에이전트"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "google-genai>=1.10.0",
+    "pymupdf>=1.25.0",
+    "rank-bm25>=0.2.2",
+    "numpy>=2.0.0",
+    "streamlit>=1.43.0",
+    "python-dotenv>=1.0.1",
+]
