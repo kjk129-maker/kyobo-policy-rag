@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-POLICIES_DIR = DATA_DIR / "policies"
+POLICIES_DIR = DATA_DIR / "policies" if (DATA_DIR / "policies").exists() and list((DATA_DIR / "policies").glob("*.pdf")) else PROJECT_ROOT
 INDEX_DIR = DATA_DIR / "index"
 
 CHUNKS_PATH = INDEX_DIR / "chunks.json"
