@@ -18,6 +18,7 @@ from src.config import (
     EMBEDDINGS_PATH,
     INDEX_DIR,
     MANIFEST_PATH,
+    PARENTS_PATH,
     POLICIES_DIR,
     get_embed_model,
     get_gemini_api_key,
@@ -29,27 +30,19 @@ HANGUL_RUN_RE = re.compile(r"[가-힣]+")
 
 
 def tokenize_korean(text: str) -> list[str]:
-    """Space-agnostic Korean + alphanumeric tokenizer for insurance policy BM25.
-
-    Generates exact article/code/number tokens plus Hangul 2-grams and 3-grams
-    so queries match even when PDFs lack spaces between Korean words.
-    """
+    """Space-agnostic Korean + alphanumeric tokenizer for insurance policy BM25."""
     if not text:
         return []
     tokens: list[str] = []
 
-    # 1) Exact article numbers, ICD codes, numbers, percentages, English words
     for m in ALNUM_TOKEN_RE.findall(text):
         norm = re.sub(r"\s+", "", m).lower()
         if norm:
             tokens.append(norm)
 
-    # 2) Space-tolerant Hangul n-grams (2-gram & 3-gram)
     for run in HANGUL_RUN_RE.findall(text):
         n = len(run)
-        if n == 1:
-            tokens.append(run)
-        elif n == 2:
+        if n <= 2:
             tokens.append(run)
         else:
             for i in range(n - 1):
@@ -66,21 +59,37 @@ class RetrievedChunk:
     score: float
     bm25_rank: int | None = None
     vector_rank: int | None = None
+    parent_text: str = ""
+    is_reference: bool = False
+    referenced_by: str = ""
+
+    @property
+    def context_text(self) -> str:
+        """Full Parent article text when available, else child excerpt."""
+        return self.parent_text or self.chunk.raw_text
 
 
 class PolicyRAGIndex:
-    """Local Hybrid (BM25 + Gemini Vector Embedding) Index for Insurance Policies."""
+    """Local Hybrid (BM25 + Gemini Vector) Index with Parent-Child & Cross-Reference expansion."""
 
     def __init__(self, index_dir: Path = INDEX_DIR) -> None:
         self.index_dir = index_dir
         self.chunks_path = index_dir / CHUNKS_PATH.name
+        self.parents_path = index_dir / PARENTS_PATH.name
         self.embeddings_path = index_dir / EMBEDDINGS_PATH.name
         self.manifest_path = index_dir / MANIFEST_PATH.name
 
         self.chunks: list[PolicyChunk] = []
+        self.parents: dict[str, str] = {}
         self.manifest: dict = {}
         self.embeddings: np.ndarray | None = None
         self.bm25: BM25Okapi | None = None
+
+        # Cross-reference lookup maps:
+        # (doc_name, rider_name, article_key) -> first matching PolicyChunk
+        # (doc_name, article_key) -> first matching PolicyChunk (great for 별표)
+        self._scoped_lookup: dict[tuple[str, str, str], PolicyChunk] = {}
+        self._doc_lookup: dict[tuple[str, str], PolicyChunk] = {}
 
     @property
     def is_loaded(self) -> bool:
@@ -102,18 +111,51 @@ class PolicyRAGIndex:
                 seen.append(c.doc_name)
         return seen
 
-    def _build_bm25(self) -> None:
+    def rider_names(self, doc_filter: list[str] | None = None) -> list[str]:
+        seen: list[str] = []
+        allowed = set(doc_filter) if doc_filter else None
+        for c in self.chunks:
+            if allowed and c.doc_name not in allowed:
+                continue
+            if c.rider_name and c.rider_name not in seen:
+                seen.append(c.rider_name)
+        return seen
+
+    def _build_auxiliary_indexes(self) -> None:
         tokenized = [tokenize_korean(c.text) for c in self.chunks]
         self.bm25 = BM25Okapi(tokenized) if tokenized else None
 
+        self._scoped_lookup.clear()
+        self._doc_lookup.clear()
+        for c in self.chunks:
+            if c.is_toc or not c.article_key:
+                continue
+            sk = (c.doc_name, c.rider_name, c.article_key)
+            if sk not in self._scoped_lookup:
+                self._scoped_lookup[sk] = c
+            dk = (c.doc_name, c.article_key)
+            if dk not in self._doc_lookup:
+                self._doc_lookup[dk] = c
+
+    def get_parent_text(self, chunk: PolicyChunk) -> str:
+        if chunk.parent_id and chunk.parent_id in self.parents:
+            return self.parents[chunk.parent_id]
+        return chunk.raw_text
+
     def load(self) -> bool:
-        """Load persisted chunks, manifest, and optional vector embeddings from disk."""
+        """Load persisted chunks, parents, manifest, and optional vector embeddings from disk."""
         if not self.chunks_path.exists():
             return False
 
         with self.chunks_path.open("r", encoding="utf-8") as f:
             raw_chunks = json.load(f)
         self.chunks = [PolicyChunk.from_dict(item) for item in raw_chunks]
+
+        if self.parents_path.exists():
+            with self.parents_path.open("r", encoding="utf-8") as f:
+                self.parents = json.load(f)
+        else:
+            self.parents = {}
 
         if self.manifest_path.exists():
             with self.manifest_path.open("r", encoding="utf-8") as f:
@@ -129,7 +171,7 @@ class PolicyRAGIndex:
         else:
             self.embeddings = None
 
-        self._build_bm25()
+        self._build_auxiliary_indexes()
         return True
 
     def build_chunks_from_dir(
@@ -137,13 +179,14 @@ class PolicyRAGIndex:
         policies_dir: Path = POLICIES_DIR,
         progress_callback: Callable[[str, float], None] | None = None,
     ) -> dict:
-        """Parse all PDFs in policies_dir and save chunk + BM25 index."""
+        """Parse all PDFs in policies_dir and save Parent-Child + BM25 index."""
         self.index_dir.mkdir(parents=True, exist_ok=True)
         pdf_files = sorted(policies_dir.glob("*.pdf"))
         if not pdf_files:
             raise FileNotFoundError(f"PDF 약관 파일이 없습니다: {policies_dir}")
 
         all_chunks: list[PolicyChunk] = []
+        all_parents: dict[str, str] = {}
         docs_meta: list[dict] = []
 
         for idx, pdf_path in enumerate(pdf_files):
@@ -151,24 +194,32 @@ class PolicyRAGIndex:
                 if progress_callback:
                     base = i / len(pdf_files)
                     frac = (cur / max(tot, 1)) / len(pdf_files)
-                    progress_callback(f"PDF 파싱 중: {name} ({cur}/{tot}p)", base + frac)
+                    progress_callback(f"PDF 정밀 파싱 중 (표/목차/띄어쓰기 복원): {name} ({cur}/{tot}p)", base + frac)
 
-            chunks, meta = parse_policy_pdf(pdf_path, progress_callback=_page_cb)
+            chunks, parents, meta = parse_policy_pdf(pdf_path, progress_callback=_page_cb)
             all_chunks.extend(chunks)
+            all_parents.update(parents)
             docs_meta.append(meta)
 
         self.chunks = all_chunks
-        self.embeddings = None  # Invalidate stale embeddings when chunks rebuild
+        self.parents = all_parents
+        self.embeddings = None
         if self.embeddings_path.exists():
             self.embeddings_path.unlink()
 
         with self.chunks_path.open("w", encoding="utf-8") as f:
             json.dump([c.to_dict() for c in self.chunks], f, ensure_ascii=False)
 
+        with self.parents_path.open("w", encoding="utf-8") as f:
+            json.dump(self.parents, f, ensure_ascii=False)
+
         self.manifest = {
+            "schema_version": 2,
             "documents": docs_meta,
             "total_chunks": len(self.chunks),
+            "total_parents": len(self.parents),
             "total_pages": sum(d["total_pages"] for d in docs_meta),
+            "total_table_pages": sum(d.get("table_pages", 0) for d in docs_meta),
             "has_embeddings": False,
             "embed_model": None,
         }
@@ -176,11 +227,11 @@ class PolicyRAGIndex:
             json.dump(self.manifest, f, ensure_ascii=False, indent=2)
 
         if progress_callback:
-            progress_callback("BM25 키워드 인덱스 생성 중...", 0.98)
-        self._build_bm25()
+            progress_callback("BM25 및 상호참조 인덱스 생성 중...", 0.98)
+        self._build_auxiliary_indexes()
 
         if progress_callback:
-            progress_callback("청킹 및 BM25 인덱스 완료", 1.0)
+            progress_callback("정밀 파싱 및 Parent-Child 인덱스 완료", 1.0)
         return self.manifest
 
     def build_embeddings(
@@ -189,7 +240,7 @@ class PolicyRAGIndex:
         embed_model: str | None = None,
         progress_callback: Callable[[str, float], None] | None = None,
     ) -> dict:
-        """Generate Gemini dense vector embeddings for all indexed chunks."""
+        """Generate Gemini dense vector embeddings for all indexed child chunks."""
         if not self.chunks:
             raise RuntimeError("먼저 PDF 파싱/청킹을 실행해야 합니다.")
 
@@ -200,7 +251,6 @@ class PolicyRAGIndex:
         model_name = get_embed_model(embed_model)
         client = genai.Client(api_key=key)
 
-        # Auto-fallback to an available embedding model if the configured one is unavailable
         try:
             avail_embed = [
                 m.name.removeprefix("models/")
@@ -221,7 +271,6 @@ class PolicyRAGIndex:
             batch = self.chunks[start : start + EMBED_BATCH_SIZE]
             texts = [c.text for c in batch]
 
-            # Retry with exponential backoff on transient rate limit / network errors
             for attempt in range(4):
                 try:
                     resp = client.models.embed_content(
@@ -269,31 +318,38 @@ class PolicyRAGIndex:
     def search(
         self,
         query: str,
-        top_k: int = 8,
+        top_k: int = 12,
         doc_filter: list[str] | None = None,
+        rider_filter: list[str] | None = None,
         api_key: str | None = None,
         embed_model: str | None = None,
         use_semantic: bool = True,
+        dedup_parent: bool = True,
     ) -> tuple[list[RetrievedChunk], str]:
-        """Hybrid search (BM25 + Gemini Vector RRF) with automatic BM25 fallback.
-
-        Returns (results, mode_label).
-        """
+        """Hybrid search (BM25 + Gemini Vector RRF) on child chunks with Parent-Child expansion."""
         if not self.is_loaded:
             return [], "unloaded"
 
         allowed_indices: set[int] | None = None
-        if doc_filter:
-            allowed_set = set(doc_filter)
+        if doc_filter or rider_filter:
+            doc_set = set(doc_filter) if doc_filter else None
+            rider_set = set(rider_filter) if rider_filter else None
             allowed_indices = {
-                i for i, c in enumerate(self.chunks) if c.doc_name in allowed_set
+                i
+                for i, c in enumerate(self.chunks)
+                if (doc_set is None or c.doc_name in doc_set)
+                and (rider_set is None or c.rider_name in rider_set)
             }
             if not allowed_indices:
                 return [], "empty_filter"
 
-        # 1) BM25 scores
+        # 1) BM25 scores on child chunks
         q_tokens = tokenize_korean(query)
-        bm25_scores = self.bm25.get_scores(q_tokens) if (self.bm25 and q_tokens) else np.zeros(len(self.chunks))
+        bm25_scores = (
+            self.bm25.get_scores(q_tokens)
+            if (self.bm25 and q_tokens)
+            else np.zeros(len(self.chunks))
+        )
         bm25_order = np.argsort(bm25_scores)[::-1]
 
         bm25_ranks: dict[int, int] = {}
@@ -306,7 +362,7 @@ class PolicyRAGIndex:
                 break
             rank_counter += 1
             bm25_ranks[i] = rank_counter
-            if rank_counter >= 60:
+            if rank_counter >= 80:
                 break
 
         # 2) Optional dense vector scores
@@ -335,13 +391,13 @@ class PolicyRAGIndex:
                         continue
                     v_rank += 1
                     vector_ranks[i] = v_rank
-                    if v_rank >= 60:
+                    if v_rank >= 80:
                         break
                 mode = "Hybrid 검색 (Gemini 벡터 + BM25)"
             except Exception:
                 mode = "BM25 키워드 검색 (임베딩 쿼리 폴백)"
 
-        # 3) Reciprocal Rank Fusion (RRF) with TOC penalty
+        # 3) Reciprocal Rank Fusion (RRF) with TOC demotion
         rrf_k = 60.0
         candidate_ids = set(bm25_ranks.keys()) | set(vector_ranks.keys())
         scored: list[RetrievedChunk] = []
@@ -356,9 +412,8 @@ class PolicyRAGIndex:
                 score += 1.25 / (rrf_k + v_rank)
 
             chunk = self.chunks[idx]
-            # Demote pure table-of-contents pages so actual clauses win
             if chunk.is_toc:
-                score *= 0.35
+                score *= 0.30
 
             scored.append(
                 RetrievedChunk(
@@ -366,8 +421,77 @@ class PolicyRAGIndex:
                     score=score,
                     bm25_rank=b_rank,
                     vector_rank=v_rank,
+                    parent_text=self.get_parent_text(chunk),
                 )
             )
 
         scored.sort(key=lambda r: r.score, reverse=True)
-        return scored[:top_k], mode
+
+        if not dedup_parent:
+            return scored[:top_k], mode
+
+        # Deduplicate by parent_id so LLM gets distinct full articles
+        deduped: list[RetrievedChunk] = []
+        seen_parents: set[str] = set()
+        for hit in scored:
+            pid = hit.chunk.parent_id or hit.chunk.chunk_id
+            if pid in seen_parents:
+                continue
+            seen_parents.add(pid)
+            deduped.append(hit)
+            if len(deduped) >= top_k:
+                break
+
+        return deduped, mode
+
+    def expand_references(
+        self,
+        hits: list[RetrievedChunk],
+        max_extra: int = 3,
+    ) -> list[RetrievedChunk]:
+        """Automatically pull in cross-referenced 별표 / 제N조 clauses cited by top hits."""
+        if not hits or max_extra <= 0:
+            return hits
+
+        existing_parents = {h.chunk.parent_id or h.chunk.chunk_id for h in hits}
+        extras: list[RetrievedChunk] = []
+
+        # Prioritize appendix references (별표) first, then same-rider article references
+        for hit in hits[:4]:
+            c = hit.chunk
+            if not c.references:
+                continue
+            ordered_refs = sorted(
+                c.references,
+                key=lambda r: (0 if r.startswith("별표") else 1, r),
+            )
+            for ref_key in ordered_refs:
+                if len(extras) >= max_extra:
+                    break
+                target: PolicyChunk | None = None
+                if ref_key.startswith("별표"):
+                    target = self._doc_lookup.get((c.doc_name, ref_key))
+                else:
+                    target = self._scoped_lookup.get((c.doc_name, c.rider_name, ref_key))
+                    if target is None:
+                        target = self._doc_lookup.get((c.doc_name, ref_key))
+
+                if target is None:
+                    continue
+                t_pid = target.parent_id or target.chunk_id
+                if t_pid in existing_parents:
+                    continue
+                existing_parents.add(t_pid)
+                extras.append(
+                    RetrievedChunk(
+                        chunk=target,
+                        score=hit.score * 0.75,
+                        parent_text=self.get_parent_text(target),
+                        is_reference=True,
+                        referenced_by=f"{c.article} (p.{c.page_start}) → {ref_key}",
+                    )
+                )
+            if len(extras) >= max_extra:
+                break
+
+        return hits + extras

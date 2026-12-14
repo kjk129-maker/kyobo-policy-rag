@@ -14,14 +14,13 @@ SYSTEM_INSTRUCTION = """당신은 생명보험사 약관 전문 AI 어시스턴�
 반드시 제공된 [참고 약관 발췌] 내용만을 근거로 정확하고 이해하기 쉽게 한국어로 답변하세요.
 
 [답변 원칙]
-1. 근거 기반: 제공된 약관 조항에 명시된 내용만 사실로 안내하고, 약관에 없는 수치·조건·특약 내용은 절대 추측하거나 지어내지 마세요.
-2. 정확한 출처 인용: 핵심 수치, 지급사유, 면책사유, 자기부담금 등을 설명할 때마다 반드시 `[상품명 | 조항 | p.쪽수]` 형식으로 출처를 함께 표기하세요.
-3. 구조화된 설명:
-   - 먼저 핵심 결론을 1~2문장으로 요약하세요.
-   - 이어서 지급 조건, 보상 한도·자기부담금, 면책/지급제한 사유, 주계약과 특별약관(특약)의 구분 등을 글머리 기호나 표로 정리하세요.
-4. 비교 질문 대응: 두 약관을 비교하는 질문이면 마크다운 표를 활용해 항목별로 명확히 비교하세요.
-5. 근거 부족 시 안내: 제공된 발췌 내용만으로 단정하기 어려운 경우, 어떤 조항이나 특약을 추가로 확인해야 하는지 솔직하게 안내하세요.
-6. 답변 마지막 줄에 "※ 실제 보험금 지급 여부는 가입하신 주계약·특약 구성 및 개별 진단·청구 서류에 따라 달라질 수 있습니다." 안내 문구를 덧붙이세요.
+1. 근거 기반: 제공된 약관 조항(본문, Markdown 표, 자동 연결된 별표/참조조항)에 명시된 내용만 사실로 안내하고, 약관에 없는 수치·조건·특약 내용은 절대 추측하거나 지어내지 마세요.
+2. 정확한 출처 인용: 핵심 수치, 지급사유, 면책사유, 자기부담금 등을 설명할 때마다 반드시 `[상품명 > 주계약/특약명 > 조항 | p.쪽수]` 형식으로 출처를 표기하세요.
+3. 주계약과 특약 명확 구분: 같은 조항 번호(예: 제3조, 제8조)라도 주계약과 특별약관(특약)의 내용이 다르므로, 어느 약관(주계약인지 특정 특약인지) 기준인지 반드시 밝혀주세요.
+4. 표·수치 정확성: Markdown 표에 담긴 자기부담금 비율, 연간 한도, 공제금액, 질병코드(C00-C97 등)는 빠뜨리지 말고 정확히 정리하세요.
+5. 비교 질문 대응: 두 약관이나 담보를 비교하는 질문이면 마크다운 표를 활용해 항목별로 명확히 비교하세요.
+6. 근거 부족 시 안내: 제공된 발췌 내용만으로 단정하기 어려운 경우, 어떤 조항이나 특약을 추가로 확인해야 하는지 솔직하게 안내하세요.
+7. 답변 마지막 줄에 "※ 실제 보험금 지급 여부는 가입하신 주계약·특약 구성 및 개별 진단·청구 서류에 따라 달라질 수 있습니다." 안내 문구를 덧붙이세요.
 """
 
 
@@ -33,10 +32,12 @@ class AgentResponse:
     retrieval_mode: str = ""
     model_used: str = ""
     target_docs: list[str] = field(default_factory=list)
+    reranked: bool = False
+    expanded_ref_count: int = 0
 
 
 class PolicyQAAgent:
-    """Agentic RAG Q&A engine over Kyobo Life insurance policy documents."""
+    """Agentic RAG Q&A engine with Parent-Child retrieval, Gemini Reranking, and Cross-Reference Expansion."""
 
     def __init__(
         self,
@@ -56,7 +57,7 @@ class PolicyQAAgent:
         available_docs: list[str],
         explicit_doc_filter: list[str] | None,
     ) -> tuple[list[str], list[str] | None]:
-        """Use Gemini to rewrite follow-up questions and expand Korean insurance terms."""
+        """Rewrite follow-up questions and expand Korean insurance terms into 1~3 search queries."""
         recent_turns = history[-4:] if history else []
         history_text = "\n".join(
             f"{'사용자' if m['role'] == 'user' else '어시스턴트'}: {m['content'][:300]}"
@@ -119,20 +120,23 @@ class PolicyQAAgent:
         self,
         queries: list[str],
         doc_filter: list[str] | None,
-        top_k: int = 8,
+        rider_filter: list[str] | None,
+        candidate_k: int = 16,
         use_semantic: bool = True,
     ) -> tuple[list[RetrievedChunk], str]:
-        merged: dict[str, RetrievedChunk] = {}
+        merged_by_parent: dict[str, RetrievedChunk] = {}
         mode_label = "BM25 키워드 검색"
 
-        per_query_k = max(top_k, 8)
+        per_query_k = max(candidate_k, 12)
         for q in queries:
             hits, mode = self.index.search(
                 query=q,
                 top_k=per_query_k,
                 doc_filter=doc_filter,
+                rider_filter=rider_filter,
                 api_key=self.api_key,
                 use_semantic=use_semantic,
+                dedup_parent=True,
             )
             if "Hybrid" in mode:
                 mode_label = mode
@@ -140,52 +144,130 @@ class PolicyQAAgent:
                 mode_label = mode
 
             for hit in hits:
-                cid = hit.chunk.chunk_id
-                if cid not in merged or hit.score > merged[cid].score:
-                    merged[cid] = hit
+                pid = hit.chunk.parent_id or hit.chunk.chunk_id
+                if pid not in merged_by_parent or hit.score > merged_by_parent[pid].score:
+                    merged_by_parent[pid] = hit
                 else:
-                    # Small boost when multiple expanded queries agree on the same clause
-                    merged[cid].score += hit.score * 0.15
+                    merged_by_parent[pid].score += hit.score * 0.15
 
-        ranked = sorted(merged.values(), key=lambda x: x.score, reverse=True)
+        ranked = sorted(merged_by_parent.values(), key=lambda x: x.score, reverse=True)
 
-        # When querying across multiple docs without filter, ensure top results aren't monopolized if both docs have strong matches
-        if not doc_filter and len(self.index.doc_names) >= 2 and len(ranked) > top_k:
+        # Balance candidates across docs when comparing multiple policies without filter
+        if not doc_filter and len(self.index.doc_names) >= 2 and len(ranked) > candidate_k:
             selected: list[RetrievedChunk] = []
-            seen_ids: set[str] = set()
-            # Reserve at least 2 slots per doc if available in top 2*top_k
-            top_pool = ranked[: top_k * 2]
+            seen_pids: set[str] = set()
+            top_pool = ranked[: candidate_k * 2]
             for dname in self.index.doc_names:
-                doc_hits = [r for r in top_pool if r.chunk.doc_name == dname][:2]
+                doc_hits = [r for r in top_pool if r.chunk.doc_name == dname][:4]
                 for h in doc_hits:
-                    if h.chunk.chunk_id not in seen_ids and len(selected) < top_k:
+                    pid = h.chunk.parent_id or h.chunk.chunk_id
+                    if pid not in seen_pids and len(selected) < candidate_k:
                         selected.append(h)
-                        seen_ids.add(h.chunk.chunk_id)
+                        seen_pids.add(pid)
             for h in ranked:
-                if len(selected) >= top_k:
+                if len(selected) >= candidate_k:
                     break
-                if h.chunk.chunk_id not in seen_ids:
+                pid = h.chunk.parent_id or h.chunk.chunk_id
+                if pid not in seen_pids:
                     selected.append(h)
-                    seen_ids.add(h.chunk.chunk_id)
+                    seen_pids.add(pid)
             selected.sort(key=lambda x: x.score, reverse=True)
-            return selected[:top_k], mode_label
+            return selected[:candidate_k], mode_label
 
-        return ranked[:top_k], mode_label
+        return ranked[:candidate_k], mode_label
+
+    def _rerank_candidates(
+        self,
+        client: genai.Client,
+        question: str,
+        candidates: list[RetrievedChunk],
+        top_k: int,
+    ) -> tuple[list[RetrievedChunk], bool]:
+        """Use Gemini to rerank top candidate clauses by exact relevance to the question."""
+        if len(candidates) <= top_k:
+            return candidates, False
+
+        cand_lines: list[str] = []
+        for idx, hit in enumerate(candidates):
+            c = hit.chunk
+            p_label = f"p.{c.page_start}" if c.page_start == c.page_end else f"p.{c.page_start}-{c.page_end}"
+            snippet = re.sub(r"\s+", " ", hit.context_text)[:280]
+            tbl_tag = " [표 포함]" if c.has_table else ""
+            cand_lines.append(
+                f"[{idx}] {c.doc_name} > {c.rider_name} > {c.article} ({p_label}){tbl_tag}\n"
+                f"    {snippet}"
+            )
+
+        prompt = f"""사용자 질문에 가장 직접적이고 정확하게 답할 수 있는 약관 후보 상위 {top_k}개의 번호를 중요도 순으로 고르세요.
+
+[사용자 질문]
+{question}
+
+[약관 후보 목록]
+{chr(10).join(cand_lines)}
+
+[선정 기준]
+- 질문의 핵심 조건·수치·지급사유·자기부담금·면책조항이 직접 적힌 본문/표를 최우선으로 고르세요.
+- 단순 목차나 요약보다 구체적 조항(`제N조`)과 보상표/별표를 우선하세요.
+- 반드시 아래 JSON 형식으로만 응답하세요:
+{{"selected_indices": [0, 3, 1]}}"""
+
+        try:
+            resp = client.models.generate_content(
+                model=self.chat_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                ),
+            )
+            data = json.loads((resp.text or "").strip())
+            indices = data.get("selected_indices", [])
+            chosen: list[RetrievedChunk] = []
+            seen: set[int] = set()
+            for idx in indices:
+                if isinstance(idx, int) and 0 <= idx < len(candidates) and idx not in seen:
+                    seen.add(idx)
+                    chosen.append(candidates[idx])
+                    if len(chosen) >= top_k:
+                        break
+            if chosen:
+                # Pad remaining slots if Gemini returned fewer than top_k
+                for i, cand in enumerate(candidates):
+                    if len(chosen) >= top_k:
+                        break
+                    if i not in seen:
+                        chosen.append(cand)
+                return chosen, True
+        except Exception:
+            pass
+
+        return candidates[:top_k], False
 
     def retrieve_only(
         self,
         question: str,
         doc_filter: list[str] | None = None,
+        rider_filter: list[str] | None = None,
         top_k: int = 6,
+        expand_refs: bool = True,
     ) -> AgentResponse:
         """Fallback mode when GEMINI_API_KEY is not yet configured."""
         hits, mode = self.index.search(
             query=question,
             top_k=top_k,
             doc_filter=doc_filter,
+            rider_filter=rider_filter,
             api_key=None,
             use_semantic=False,
+            dedup_parent=True,
         )
+        ref_count = 0
+        if expand_refs and hits:
+            before = len(hits)
+            hits = self.index.expand_references(hits, max_extra=2)
+            ref_count = len(hits) - before
+
         if not hits:
             msg = "관련 약관 조항을 찾지 못했습니다. 다른 키워드로 검색해 보세요."
         else:
@@ -195,14 +277,16 @@ class PolicyQAAgent:
                 f"질문과 가장 관련성 높은 약관 조항 **{len(hits)}건**을 찾았습니다:",
             ]
             for i, h in enumerate(hits, 1):
+                c = h.chunk
                 p_label = (
-                    f"p.{h.chunk.page_start}"
-                    if h.chunk.page_start == h.chunk.page_end
-                    else f"p.{h.chunk.page_start}-{h.chunk.page_end}"
+                    f"p.{c.page_start}"
+                    if c.page_start == c.page_end
+                    else f"p.{c.page_start}-{c.page_end}"
                 )
-                snippet = re.sub(r"\s+", " ", h.chunk.raw_text)[:180]
+                ref_prefix = "🔗[참조자동연결] " if h.is_reference else ""
+                snippet = re.sub(r"\s+", " ", h.context_text)[:180]
                 lines.append(
-                    f"{i}. **[{h.chunk.doc_name} | {h.chunk.article} | {p_label}]** — {snippet}..."
+                    f"{i}. {ref_prefix}**[{c.doc_name} > {c.rider_name} > {c.article} | {p_label}]** — {snippet}..."
                 )
             msg = "\n".join(lines)
 
@@ -213,6 +297,8 @@ class PolicyQAAgent:
             retrieval_mode=mode,
             model_used="검색 미리보기 (API 키 미설정)",
             target_docs=doc_filter or self.index.doc_names,
+            reranked=False,
+            expanded_ref_count=ref_count,
         )
 
     def answer(
@@ -220,12 +306,21 @@ class PolicyQAAgent:
         question: str,
         history: list[dict] | None = None,
         doc_filter: list[str] | None = None,
+        rider_filter: list[str] | None = None,
         top_k: int = 8,
         use_semantic: bool = True,
+        use_rerank: bool = True,
+        expand_refs: bool = True,
     ) -> AgentResponse:
-        """Run full Agentic RAG: query planning -> hybrid retrieval -> grounded Gemini answer."""
+        """Run full Agentic RAG: query planning -> hybrid retrieval -> reranking -> cross-ref expansion -> grounded answer."""
         if not self.api_key:
-            return self.retrieve_only(question=question, doc_filter=doc_filter, top_k=top_k)
+            return self.retrieve_only(
+                question=question,
+                doc_filter=doc_filter,
+                rider_filter=rider_filter,
+                top_k=top_k,
+                expand_refs=expand_refs,
+            )
 
         client = genai.Client(api_key=self.api_key)
         available_docs = self.index.doc_names
@@ -239,17 +334,19 @@ class PolicyQAAgent:
             explicit_doc_filter=doc_filter,
         )
 
-        # 2) Multi-query hybrid retrieval
-        sources, retrieval_mode = self._multi_query_retrieve(
+        # 2) Multi-query hybrid retrieval (pull wider candidate pool for reranking)
+        candidate_k = max(top_k * 2, 14) if use_rerank else top_k
+        candidates, retrieval_mode = self._multi_query_retrieve(
             queries=queries,
             doc_filter=target_docs,
-            top_k=top_k,
+            rider_filter=rider_filter,
+            candidate_k=candidate_k,
             use_semantic=use_semantic,
         )
 
-        if not sources:
+        if not candidates:
             return AgentResponse(
-                answer="검색된 약관 조항이 없습니다. 약관 필터를 '전체'로 변경하거나 다른 키워드로 질문해 보세요.",
+                answer="검색된 약관 조항이 없습니다. 약관/특약 필터를 '전체'로 변경하거나 다른 키워드로 질문해 보세요.",
                 sources=[],
                 search_queries=queries,
                 retrieval_mode=retrieval_mode,
@@ -257,7 +354,26 @@ class PolicyQAAgent:
                 target_docs=target_docs or available_docs,
             )
 
-        # 3) Build grounded prompt with numbered citations
+        # 3) Gemini LLM Reranking
+        reranked = False
+        if use_rerank and len(candidates) > top_k:
+            sources, reranked = self._rerank_candidates(
+                client=client,
+                question=question,
+                candidates=candidates,
+                top_k=top_k,
+            )
+        else:
+            sources = candidates[:top_k]
+
+        # 4) Cross-Reference Auto-Expansion (별표 / 제N조)
+        expanded_ref_count = 0
+        if expand_refs:
+            before_cnt = len(sources)
+            sources = self.index.expand_references(sources, max_extra=2)
+            expanded_ref_count = len(sources) - before_cnt
+
+        # 5) Build grounded prompt using full Parent clause text
         context_blocks: list[str] = []
         for idx, hit in enumerate(sources, 1):
             c = hit.chunk
@@ -266,9 +382,10 @@ class PolicyQAAgent:
                 if c.page_start == c.page_end
                 else f"p.{c.page_start}-{c.page_end}"
             )
+            ref_note = f" [자동 연결 참조: {hit.referenced_by}]" if hit.is_reference else ""
             context_blocks.append(
-                f"--- [출처 {idx}] {c.doc_name} | {c.section_type} | {c.article} | {p_label} ---\n"
-                f"{c.raw_text}"
+                f"--- [출처 {idx}] {c.doc_name} > {c.rider_name} > {c.article} | {p_label}{ref_note} ---\n"
+                f"{hit.context_text}"
             )
         context_str = "\n\n".join(context_blocks)
 
@@ -306,4 +423,6 @@ class PolicyQAAgent:
             retrieval_mode=retrieval_mode,
             model_used=self.chat_model,
             target_docs=target_docs or available_docs,
+            reranked=reranked,
+            expanded_ref_count=expanded_ref_count,
         )

@@ -33,11 +33,13 @@ def main() -> int:
         manifest = index.build_chunks_from_dir(POLICIES_DIR, progress_callback=_progress)
         print(
             f"\n[완료] 총 {len(manifest['documents'])}개 약관 / "
-            f"{manifest['total_pages']}페이지 / {manifest['total_chunks']}개 조항 청크 생성"
+            f"{manifest['total_pages']}페이지 (표 {manifest.get('total_table_pages', 0)}p) / "
+            f"{manifest.get('total_parents', 0)}개 조항(Parent) / {manifest['total_chunks']}개 검색청크(Child) 생성"
         )
         for d in manifest["documents"]:
             print(
-                f"  - {d['doc_name']} ({d['total_pages']}p, {d['num_chunks']} chunks)"
+                f"  - {d['doc_name']} ({d['total_pages']}p, 표 {d.get('table_pages', 0)}p, "
+                f"특약/구분 {d.get('num_riders', 0)}개, Parent {d.get('num_parents', 0)}, Child {d['num_chunks']})"
             )
     else:
         if not index.load():

@@ -7,10 +7,16 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-POLICIES_DIR = DATA_DIR / "policies" if (DATA_DIR / "policies").exists() and list((DATA_DIR / "policies").glob("*.pdf")) else PROJECT_ROOT
+_DEFAULT_POLICIES_DIR = DATA_DIR / "policies"
+POLICIES_DIR = (
+    _DEFAULT_POLICIES_DIR
+    if _DEFAULT_POLICIES_DIR.exists() and list(_DEFAULT_POLICIES_DIR.glob("*.pdf"))
+    else PROJECT_ROOT
+)
 INDEX_DIR = DATA_DIR / "index"
 
 CHUNKS_PATH = INDEX_DIR / "chunks.json"
+PARENTS_PATH = INDEX_DIR / "parents.json"
 EMBEDDINGS_PATH = INDEX_DIR / "embeddings.npz"
 MANIFEST_PATH = INDEX_DIR / "manifest.json"
 
