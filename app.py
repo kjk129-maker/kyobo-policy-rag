@@ -261,8 +261,8 @@ def main() -> None:
                     f"`특약/구분 {d.get('num_riders', 0)}개` · `Parent {d.get('num_parents', 0)}` / `Child {d['num_chunks']}`"
                 )
             st.caption(
-                f"BM25 + Parent-Child + 상호참조: ✅ 활성  \n"
-                f"Gemini 벡터 인덱스: {'✅ 활성 (Hybrid)' if index.has_embeddings else '⬜ 미생성 (BM25 모드)'}"
+                "검색 엔진: ✅ 한국어 BM25 + Parent-Child + 별표 상호참조"
+                + (" + Gemini 벡터 Hybrid" if index.has_embeddings else " + Gemini Reranking")
             )
 
             selected_docs = st.multiselect(
@@ -281,25 +281,6 @@ def main() -> None:
             st.warning("아직 약관 인덱스가 구축되지 않았습니다.")
             selected_docs = []
             selected_riders = []
-
-        if index.is_loaded and not index.has_embeddings:
-            if st.button(
-                "✨ Gemini 벡터 임베딩 생성 (Hybrid 활성화)",
-                use_container_width=True,
-                disabled=not bool(effective_key),
-                help="API 키 연결 후 클릭하면 의미 기반 하이브리드 검색이 활성화됩니다.",
-            ):
-                prog = st.progress(0.0, text="임베딩 준비 중...")
-                try:
-                    def _emb_cb(msg: str, ratio: float) -> None:
-                        prog.progress(min(max(ratio, 0.0), 1.0), text=msg)
-
-                    index.build_embeddings(api_key=effective_key, progress_callback=_emb_cb)
-                    st.cache_resource.clear()
-                    st.success("Gemini 벡터 인덱스 생성 완료! 하이브리드 검색이 활성화되었습니다.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"임베딩 생성 중 오류: {exc}")
 
         st.divider()
         st.subheader("➕ 약관 PDF 추가 / 재구축")
