@@ -18,6 +18,7 @@ INDEX_DIR = DATA_DIR / "index"
 CHUNKS_PATH = INDEX_DIR / "chunks.json"
 PARENTS_PATH = INDEX_DIR / "parents.json"
 EMBEDDINGS_PATH = INDEX_DIR / "embeddings.npz"
+PARENT_EMBEDDINGS_PATH = INDEX_DIR / "parent_embeddings.npz"
 MANIFEST_PATH = INDEX_DIR / "manifest.json"
 
 DEFAULT_CHAT_MODEL = "gemini-3.5-flash"

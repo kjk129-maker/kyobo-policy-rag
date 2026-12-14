@@ -18,13 +18,14 @@ SYSTEM_INSTRUCTION = """당신은 생명보험사 약관 전문 AI 상담사입�
 
 ### 💡 핵심 답변
 - 질문에 대한 **직접적인 결론(가능/불가능/조건부 가능, 정확한 금액·비율·한도·기간 등)**을 맨 첫 문장에 바로 제시하세요.
-- 절대로 "약관 제N조에 따르면..."이나 조항 원문 나열로 시작하지 마세요. 고객에게 바로 답해주듯 쉽고 명확한 한국어로 결론부터 말하세요.
+- 절대로 "약관 제N조에 따르면..."이나 조항 원문 나열로 시작하지 마세요. 고객이나 동료에게 바로 답해주듯 쉽고 명확한 한국어로 결론부터 말하세요.
 - 항목이 여러 개(예: 제자리암·경계성종양·갑상선암 등)라면 핵심 결론을 **한눈에 보는 요약 표 또는 짧은 불릿**으로 바로 정리하세요.
 
 ### 📋 세부 조건 및 주의사항
 - 핵심 답변에 영향을 주는 핵심 조건(지급 요건, 자기부담금·공제금액, 연간 한도, 면책·감액 기간, 주계약 vs 특약 차이, 보상 제외 사유)만 **핵심 위주로 간결하게** 정리하세요.
 - 약관 문장을 그대로 길게 복사해 붙이지 말고, 실무적으로 이해하기 쉽게 풀어 쓰세요.
 - 비교 질문이면 마크다운 표로 항목별 차이를 명확히 비교하세요.
+- **실무 계산 예시**: 질문이 자기부담금·공제비율·연간 한도·감액(50%) 등과 관련 있다면, 약관 수치만을 바탕으로 **🧮 계산 예시 1줄**(예: *진료비 10만원 발생 시 → 3만원 vs 30%(3만원) 중 큰 3만원 공제 후 7만원 지급*)을 덧붙여 직관적으로 이해할 수 있게 하세요.
 
 ### 📌 근거 조항
 - 답변의 근거가 된 조항을 `[상품명 > 주계약/특약명 > 조항 | p.쪽수]` 형식으로 간결하게 나열하세요.
@@ -35,6 +36,14 @@ SYSTEM_INSTRUCTION = """당신은 생명보험사 약관 전문 AI 상담사입�
 3. 답변 마지막 줄에 아래 안내 문구를 덧붙이세요:
    "※ 실제 보험금 지급 여부는 가입하신 주계약·특약 구성 및 개별 진단·청구 서류에 따라 달라질 수 있습니다."
 """
+
+
+def _parse_json_safe(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return json.loads(text)
 
 
 @dataclass
@@ -50,7 +59,7 @@ class AgentResponse:
 
 
 class PolicyQAAgent:
-    """Agentic RAG Q&A engine with Parent-Child retrieval, Gemini Reranking, and Cross-Reference Expansion."""
+    """Agentic RAG Q&A engine with Domain Synonyms, Parent-Child Retrieval, Gemini Reranking, and Cross-Reference Expansion."""
 
     def __init__(
         self,
@@ -61,6 +70,8 @@ class PolicyQAAgent:
         self.index = index
         self.api_key = get_gemini_api_key(api_key)
         self.chat_model = get_chat_model(chat_model)
+        self._active_model: str = self.chat_model
+        self._active_model_label: str = self.chat_model
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -75,14 +86,14 @@ class PolicyQAAgent:
         msg = str(exc).upper()
         return "404" in msg or "NOT_FOUND" in msg
 
-    def _fallback_models(self, client: genai.Client) -> list[str]:
+    def _fallback_models(self, client: genai.Client, exclude: str) -> list[str]:
         """Discover actually available generateContent Gemini models from the user's API key."""
         available: list[str] = []
         skip = ("embed", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa", "preview")
         try:
             for m in client.models.list():
                 short = (getattr(m, "name", "") or "").removeprefix("models/")
-                if not short.startswith("gemini-") or short == self.chat_model:
+                if not short.startswith("gemini-") or short == exclude:
                     continue
                 if any(sk in short.lower() for sk in skip):
                     continue
@@ -98,7 +109,7 @@ class PolicyQAAgent:
         for m in sorted(available, reverse=True):
             if m not in ordered:
                 ordered.append(m)
-        if not ordered and self.chat_model != "gemini-3.5-flash-lite":
+        if not ordered and exclude != "gemini-3.5-flash-lite":
             ordered = ["gemini-3.5-flash-lite"]
         return ordered[:4]
 
@@ -107,28 +118,31 @@ class PolicyQAAgent:
         client: genai.Client,
         contents: str,
         config: types.GenerateContentConfig,
+        max_primary_attempts: int = 2,
     ) -> tuple[object, str]:
-        """Call generate_content with automatic retry on 503/429 and live-discovered model fallback."""
+        """Call generate_content with retry + live model fallback, caching the working model across sub-steps."""
+        primary_model = self._active_model
         primary_exc: Exception | None = None
-        for attempt in range(3):
+
+        for attempt in range(max_primary_attempts):
             try:
                 resp = client.models.generate_content(
-                    model=self.chat_model,
+                    model=primary_model,
                     contents=contents,
                     config=config,
                 )
-                return resp, self.chat_model
+                return resp, self._active_model_label
             except Exception as exc:
                 primary_exc = exc
                 if self._is_not_found_error(exc):
-                    break  # Immediately try available fallback models
+                    break
                 if not self._is_transient_error(exc):
                     raise
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
+                if attempt + 1 < max_primary_attempts:
+                    time.sleep(1.2 * (attempt + 1))
 
-        # Primary model unavailable or overloaded -> try verified available Gemini models
-        for fb_model in self._fallback_models(client):
+        # Primary model unavailable or overloaded -> switch to first working live model and cache it
+        for fb_model in self._fallback_models(client, exclude=primary_model):
             for attempt in range(2):
                 try:
                     resp = client.models.generate_content(
@@ -136,10 +150,12 @@ class PolicyQAAgent:
                         contents=contents,
                         config=config,
                     )
-                    return resp, f"{fb_model} (자동 전환)"
+                    self._active_model = fb_model
+                    self._active_model_label = f"{fb_model} (자동 전환)"
+                    return resp, self._active_model_label
                 except Exception as exc:
                     if self._is_transient_error(exc) and attempt == 0:
-                        time.sleep(1.5)
+                        time.sleep(1.2)
                         continue
                     break
 
@@ -186,16 +202,16 @@ class PolicyQAAgent:
 {{"queries": ["검색어1", "검색어2"], "target_docs": null}}"""
 
         try:
-            resp = client.models.generate_content(
-                model=self.chat_model,
+            resp, _ = self._generate_with_retry(
+                client=client,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     temperature=0.1,
                     response_mime_type="application/json",
                 ),
+                max_primary_attempts=1,
             )
-            raw = (resp.text or "").strip()
-            data = json.loads(raw)
+            data = _parse_json_safe(resp.text or "")
             queries = [
                 str(q).strip()
                 for q in data.get("queries", [])
@@ -253,7 +269,6 @@ class PolicyQAAgent:
 
         ranked = sorted(merged_by_parent.values(), key=lambda x: x.score, reverse=True)
 
-        # Balance candidates across docs when comparing multiple policies without filter
         if not doc_filter and len(self.index.doc_names) >= 2 and len(ranked) > candidate_k:
             selected: list[RetrievedChunk] = []
             seen_pids: set[str] = set()
@@ -284,7 +299,7 @@ class PolicyQAAgent:
         candidates: list[RetrievedChunk],
         top_k: int,
     ) -> tuple[list[RetrievedChunk], bool]:
-        """Use Gemini to rerank top candidate clauses by exact relevance to the question."""
+        """Use Gemini (via _generate_with_retry) to rerank top candidate clauses by exact relevance."""
         if len(candidates) <= top_k:
             return candidates, False
 
@@ -292,7 +307,7 @@ class PolicyQAAgent:
         for idx, hit in enumerate(candidates):
             c = hit.chunk
             p_label = f"p.{c.page_start}" if c.page_start == c.page_end else f"p.{c.page_start}-{c.page_end}"
-            snippet = re.sub(r"\s+", " ", hit.context_text)[:280]
+            snippet = re.sub(r"\s+", " ", hit.context_text)[:300]
             tbl_tag = " [표 포함]" if c.has_table else ""
             cand_lines.append(
                 f"[{idx}] {c.doc_name} > {c.rider_name} > {c.article} ({p_label}){tbl_tag}\n"
@@ -308,21 +323,23 @@ class PolicyQAAgent:
 {chr(10).join(cand_lines)}
 
 [선정 기준]
-- 질문의 핵심 조건·수치·지급사유·자기부담금·면책조항이 직접 적힌 본문/표를 최우선으로 고르세요.
-- 단순 목차나 요약보다 구체적 조항(`제N조`)과 보상표/별표를 우선하세요.
+- 질문의 핵심 조건·수치·지급사유·자기부담금·면책조항이 직접 적힌 본문(`제N조`)과 보상표/별표를 최우선으로 고르세요.
+- 사용자가 특정 특약을 지정하지 않았다면 주계약(보통약관)과 질문에 직결되는 핵심 특약을 우선하세요.
+- 단순 목차나 개요 안내는 뒤로 미루세요.
 - 반드시 아래 JSON 형식으로만 응답하세요:
 {{"selected_indices": [0, 3, 1]}}"""
 
         try:
-            resp = client.models.generate_content(
-                model=self.chat_model,
+            resp, _ = self._generate_with_retry(
+                client=client,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     temperature=0.0,
                     response_mime_type="application/json",
                 ),
+                max_primary_attempts=1,
             )
-            data = json.loads((resp.text or "").strip())
+            data = _parse_json_safe(resp.text or "")
             indices = data.get("selected_indices", [])
             chosen: list[RetrievedChunk] = []
             seen: set[int] = set()
@@ -333,7 +350,6 @@ class PolicyQAAgent:
                     if len(chosen) >= top_k:
                         break
             if chosen:
-                # Pad remaining slots if Gemini returned fewer than top_k
                 for i, cand in enumerate(candidates):
                     if len(chosen) >= top_k:
                         break
@@ -426,7 +442,7 @@ class PolicyQAAgent:
         client = genai.Client(api_key=self.api_key)
         available_docs = self.index.doc_names
 
-        # 1) Agentic query planning
+        # 1) Agentic query planning (with auto-fallback model resolution)
         queries, target_docs = self._plan_queries(
             client=client,
             question=question,
@@ -435,8 +451,8 @@ class PolicyQAAgent:
             explicit_doc_filter=doc_filter,
         )
 
-        # 2) Multi-query hybrid retrieval (pull wider candidate pool for reranking)
-        candidate_k = max(top_k * 2, 14) if use_rerank else top_k
+        # 2) Multi-query domain-enriched hybrid retrieval
+        candidate_k = max(top_k * 2, 16) if use_rerank else top_k
         candidates, retrieval_mode = self._multi_query_retrieve(
             queries=queries,
             doc_filter=target_docs,
@@ -451,11 +467,11 @@ class PolicyQAAgent:
                 sources=[],
                 search_queries=queries,
                 retrieval_mode=retrieval_mode,
-                model_used=self.chat_model,
+                model_used=self._active_model_label,
                 target_docs=target_docs or available_docs,
             )
 
-        # 3) Gemini LLM Reranking
+        # 3) Gemini LLM Reranking (uses cached working model)
         reranked = False
         if use_rerank and len(candidates) > top_k:
             sources, reranked = self._rerank_candidates(
@@ -505,7 +521,7 @@ class PolicyQAAgent:
 [사용자 질문]
 {question}
 
-위 [참고 약관 발췌]를 근거로 답변하되, 약관 원문을 길게 나열하지 말고 반드시 `### 💡 핵심 답변`에서 질문에 대한 직접적인 답(결론·가능 여부·핵심 수치)을 맨 먼저 명확하게 제시해 주세요."""
+위 [참고 약관 발췌]를 근거로 답변하되, 약관 원문을 길게 나열하지 말고 반드시 `### 💡 핵심 답변`에서 질문에 대한 직접적인 답(결론·가능 여부·핵심 수치)을 맨 먼저 명확하게 제시해 주세요. 자기부담금·비율·한도·감액 질문이라면 짧은 `🧮 계산 예시`도 함께 제시하세요."""
 
         resp, used_model = self._generate_with_retry(
             client=client,
@@ -514,6 +530,7 @@ class PolicyQAAgent:
                 system_instruction=SYSTEM_INSTRUCTION,
                 temperature=0.2,
             ),
+            max_primary_attempts=3,
         )
         answer_text = (resp.text or "").strip() or "답변을 생성하지 못했습니다."
 

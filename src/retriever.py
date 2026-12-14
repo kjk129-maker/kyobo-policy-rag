@@ -18,6 +18,7 @@ from src.config import (
     EMBEDDINGS_PATH,
     INDEX_DIR,
     MANIFEST_PATH,
+    PARENT_EMBEDDINGS_PATH,
     PARENTS_PATH,
     POLICIES_DIR,
     get_embed_model,
@@ -27,6 +28,48 @@ from src.pdf_parser import PolicyChunk, parse_policy_pdf
 
 ALNUM_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[.,%-][A-Za-z0-9]+)*|제\s*\d+\s*조|별\s*표\s*\d+")
 HANGUL_RUN_RE = re.compile(r"[가-힣]+")
+RETRY_DELAY_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)s|retryDelay['\":\s]+(\d+)s", re.IGNORECASE)
+
+# Korean life/health insurance domain synonym dictionary (zero-latency query enrichment)
+INSURANCE_SYNONYMS: dict[str, str] = {
+    "유사암": "제자리암 경계성종양 기타피부암 갑상선암",
+    "소액암": "제자리암 경계성종양 기타피부암 갑상선암 대장점막내암",
+    "실비": "실손의료비 급여 비급여 본인부담금 자기부담금",
+    "실손": "실손의료비 급여 비급여 본인부담금 자기부담금",
+    "도수치료": "도수치료 체외충격파치료 증식치료 3대비급여",
+    "체외충격파": "도수치료 체외충격파치료 증식치료 3대비급여",
+    "주사료": "비급여 주사료 3대비급여",
+    "mri": "자기공명영상진단 MRI MRA 3대비급여",
+    "면책": "보상하지 않는 사항 지급하지 않는 사유 암보장개시일 90일",
+    "면책기간": "암보장개시일 계약일부터 90일",
+    "감액": "50% 지급 계약일부터 1년 2년 미만 감액",
+    "자기부담금": "자기부담금 공제금액 본인부담금 20% 30%",
+    "공제": "자기부담금 공제금액 본인부담금",
+    "갱신": "갱신형 갱신주기 보험기간 갱신계약",
+    "재진단": "재진단암 두번째암 원발암 전이암 재발암",
+    "두번째암": "플러스두번째암 재진단암 원발암 전이암",
+    "항암": "항암약물치료 항암방사선치료 암직접치료",
+    "고지의무": "계약 전 알릴 의무 위반의 효과",
+    "알릴의무": "계약 전 알릴 의무 위반의 효과",
+    "청약철회": "청약의 철회 15일 30일",
+    "부활": "해지된 계약의 부활 효력회복",
+}
+
+NUMERIC_INTENT_HINTS = ("얼마", "한도", "비율", "%", "만원", "자기부담금", "공제", "지급률", "금액", "횟수", "비교")
+
+
+def expand_domain_synonyms(query: str) -> str:
+    """Append exact Korean insurance policy terminology for colloquial query terms."""
+    if not query:
+        return query
+    lower_q = query.lower()
+    additions: list[str] = []
+    for key, expansion in INSURANCE_SYNONYMS.items():
+        if key in lower_q:
+            additions.append(expansion)
+    if not additions:
+        return query
+    return f"{query} {' '.join(additions)}"
 
 
 def tokenize_korean(text: str) -> list[str]:
@@ -53,6 +96,17 @@ def tokenize_korean(text: str) -> list[str]:
     return tokens
 
 
+def _parse_retry_seconds(exc: Exception, default_sec: float = 35.0) -> float:
+    m = RETRY_DELAY_RE.search(str(exc))
+    if m:
+        val = m.group(1) or m.group(2)
+        try:
+            return max(float(val) + 2.0, 5.0)
+        except ValueError:
+            pass
+    return default_sec
+
+
 @dataclass
 class RetrievedChunk:
     chunk: PolicyChunk
@@ -70,24 +124,27 @@ class RetrievedChunk:
 
 
 class PolicyRAGIndex:
-    """Local Hybrid (BM25 + Gemini Vector) Index with Parent-Child & Cross-Reference expansion."""
+    """Local Hybrid (BM25 + Parent/Child Gemini Vector) Index with Domain Boost & Cross-Reference Expansion."""
 
     def __init__(self, index_dir: Path = INDEX_DIR) -> None:
         self.index_dir = index_dir
         self.chunks_path = index_dir / CHUNKS_PATH.name
         self.parents_path = index_dir / PARENTS_PATH.name
         self.embeddings_path = index_dir / EMBEDDINGS_PATH.name
+        self.parent_embeddings_path = index_dir / PARENT_EMBEDDINGS_PATH.name
         self.manifest_path = index_dir / MANIFEST_PATH.name
 
         self.chunks: list[PolicyChunk] = []
         self.parents: dict[str, str] = {}
         self.manifest: dict = {}
-        self.embeddings: np.ndarray | None = None
-        self.bm25: BM25Okapi | None = None
 
-        # Cross-reference lookup maps:
-        # (doc_name, rider_name, article_key) -> first matching PolicyChunk
-        # (doc_name, article_key) -> first matching PolicyChunk (great for 별표)
+        # Child-level embeddings (legacy) and Parent-level embeddings (preferred, compact float16->float32)
+        self.embeddings: np.ndarray | None = None
+        self.parent_embeddings: np.ndarray | None = None
+        self.parent_id_order: list[str] = []
+        self._parent_to_first_chunk: dict[str, PolicyChunk] = {}
+
+        self.bm25: BM25Okapi | None = None
         self._scoped_lookup: dict[tuple[str, str, str], PolicyChunk] = {}
         self._doc_lookup: dict[tuple[str, str], PolicyChunk] = {}
 
@@ -96,7 +153,17 @@ class PolicyRAGIndex:
         return len(self.chunks) > 0 and self.bm25 is not None
 
     @property
+    def has_parent_embeddings(self) -> bool:
+        return (
+            self.parent_embeddings is not None
+            and len(self.parent_id_order) > 0
+            and self.parent_embeddings.shape[0] == len(self.parent_id_order)
+        )
+
+    @property
     def has_embeddings(self) -> bool:
+        if self.has_parent_embeddings:
+            return True
         return (
             self.embeddings is not None
             and len(self.chunks) > 0
@@ -127,7 +194,12 @@ class PolicyRAGIndex:
 
         self._scoped_lookup.clear()
         self._doc_lookup.clear()
+        self._parent_to_first_chunk.clear()
+
         for c in self.chunks:
+            pid = c.parent_id or c.chunk_id
+            if pid not in self._parent_to_first_chunk:
+                self._parent_to_first_chunk[pid] = c
             if c.is_toc or not c.article_key:
                 continue
             sk = (c.doc_name, c.rider_name, c.article_key)
@@ -161,15 +233,31 @@ class PolicyRAGIndex:
             with self.manifest_path.open("r", encoding="utf-8") as f:
                 self.manifest = json.load(f)
 
+        # Load Parent-level embeddings first (preferred)
+        self.parent_embeddings = None
+        self.parent_id_order = []
+        if self.parent_embeddings_path.exists():
+            try:
+                data = np.load(self.parent_embeddings_path, allow_pickle=False)
+                arr = data["embeddings"].astype(np.float32)
+                pids = [str(x) for x in data["parent_ids"].tolist()]
+                if arr.shape[0] == len(pids) and len(pids) > 0:
+                    self.parent_embeddings = arr
+                    self.parent_id_order = pids
+            except Exception:
+                self.parent_embeddings = None
+                self.parent_id_order = []
+
+        # Optional child-level embeddings
+        self.embeddings = None
         if self.embeddings_path.exists():
-            data = np.load(self.embeddings_path)
-            arr = data["embeddings"]
-            if arr.shape[0] == len(self.chunks):
-                self.embeddings = arr.astype(np.float32)
-            else:
+            try:
+                data = np.load(self.embeddings_path, allow_pickle=False)
+                arr = data["embeddings"]
+                if arr.shape[0] == len(self.chunks):
+                    self.embeddings = arr.astype(np.float32)
+            except Exception:
                 self.embeddings = None
-        else:
-            self.embeddings = None
 
         self._build_auxiliary_indexes()
         return True
@@ -194,7 +282,10 @@ class PolicyRAGIndex:
                 if progress_callback:
                     base = i / len(pdf_files)
                     frac = (cur / max(tot, 1)) / len(pdf_files)
-                    progress_callback(f"PDF 정밀 파싱 중 (표/목차/띄어쓰기 복원): {name} ({cur}/{tot}p)", base + frac)
+                    progress_callback(
+                        f"PDF 정밀 파싱 중 (표/목차/띄어쓰기 복원): {name} ({cur}/{tot}p)",
+                        base + frac,
+                    )
 
             chunks, parents, meta = parse_policy_pdf(pdf_path, progress_callback=_page_cb)
             all_chunks.extend(chunks)
@@ -204,8 +295,11 @@ class PolicyRAGIndex:
         self.chunks = all_chunks
         self.parents = all_parents
         self.embeddings = None
-        if self.embeddings_path.exists():
-            self.embeddings_path.unlink()
+        self.parent_embeddings = None
+        self.parent_id_order = []
+        for stale in (self.embeddings_path, self.parent_embeddings_path):
+            if stale.exists():
+                stale.unlink()
 
         with self.chunks_path.open("w", encoding="utf-8") as f:
             json.dump([c.to_dict() for c in self.chunks], f, ensure_ascii=False)
@@ -234,23 +328,8 @@ class PolicyRAGIndex:
             progress_callback("정밀 파싱 및 Parent-Child 인덱스 완료", 1.0)
         return self.manifest
 
-    def build_embeddings(
-        self,
-        api_key: str | None = None,
-        embed_model: str | None = None,
-        progress_callback: Callable[[str, float], None] | None = None,
-    ) -> dict:
-        """Generate Gemini dense vector embeddings for all indexed child chunks."""
-        if not self.chunks:
-            raise RuntimeError("먼저 PDF 파싱/청킹을 실행해야 합니다.")
-
-        key = get_gemini_api_key(api_key)
-        if not key:
-            raise ValueError("GEMINI_API_KEY가 설정되어 있지 않습니다.")
-
+    def _resolve_embed_model(self, client: genai.Client, embed_model: str | None) -> str:
         model_name = get_embed_model(embed_model)
-        client = genai.Client(api_key=key)
-
         try:
             avail_embed = [
                 m.name.removeprefix("models/")
@@ -263,57 +342,137 @@ class PolicyRAGIndex:
                 model_name = avail_embed[0]
         except Exception:
             pass
+        return model_name
 
-        vectors: list[list[float]] = []
-        total = len(self.chunks)
+    def build_parent_embeddings(
+        self,
+        api_key: str | None = None,
+        embed_model: str | None = None,
+        batch_size: int = 45,
+        progress_callback: Callable[[str, float], None] | None = None,
+    ) -> dict:
+        """Build compact float16 Parent-level Gemini embeddings with 429 auto-wait and resumable checkpointing."""
+        if not self.parents:
+            raise RuntimeError("먼저 PDF 파싱/청킹을 실행해야 합니다.")
 
-        for start in range(0, total, EMBED_BATCH_SIZE):
-            batch = self.chunks[start : start + EMBED_BATCH_SIZE]
-            texts = [c.text for c in batch]
+        key = get_gemini_api_key(api_key)
+        if not key:
+            raise ValueError("GEMINI_API_KEY가 설정되어 있지 않습니다.")
 
-            for attempt in range(4):
+        client = genai.Client(api_key=key)
+        model_name = self._resolve_embed_model(client, embed_model)
+
+        # Build ordered list of (parent_id, rich_text_for_embedding)
+        ordered_pids = list(self.parents.keys())
+        ckpt_path = self.index_dir / "parent_embeddings_ckpt.npz"
+
+        done_map: dict[str, np.ndarray] = {}
+        if ckpt_path.exists():
+            try:
+                ckpt = np.load(ckpt_path, allow_pickle=False)
+                c_pids = [str(x) for x in ckpt["parent_ids"].tolist()]
+                c_vecs = ckpt["embeddings"].astype(np.float32)
+                for pid, vec in zip(c_pids, c_vecs):
+                    if pid in self.parents:
+                        done_map[pid] = vec
+            except Exception:
+                done_map = {}
+
+        remaining = [pid for pid in ordered_pids if pid not in done_map]
+        total = len(ordered_pids)
+
+        if progress_callback and done_map:
+            progress_callback(
+                f"기존 체크포인트에서 이어서 진행 ({len(done_map)}/{total} Parent 완료)",
+                len(done_map) / total,
+            )
+
+        for start in range(0, len(remaining), batch_size):
+            batch_pids = remaining[start : start + batch_size]
+            texts: list[str] = []
+            for pid in batch_pids:
+                c = self._parent_to_first_chunk.get(pid)
+                prefix = (
+                    f"[{c.doc_name} > {c.rider_name} > {c.article} | p.{c.page_start}]\n"
+                    if c
+                    else ""
+                )
+                texts.append((prefix + self.parents[pid])[:2200])
+
+            for attempt in range(8):
                 try:
                     resp = client.models.embed_content(
                         model=model_name,
                         contents=texts,
-                        config=types.EmbedContentConfig(
-                            task_type="RETRIEVAL_DOCUMENT",
-                        ),
+                        config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
                     )
-                    batch_vecs = [e.values for e in resp.embeddings]
-                    vectors.extend(batch_vecs)
+                    for pid, emb in zip(batch_pids, resp.embeddings):
+                        vec = np.asarray(emb.values, dtype=np.float32)
+                        norm = float(np.linalg.norm(vec))
+                        done_map[pid] = vec / norm if norm > 0 else vec
                     break
                 except Exception as exc:
-                    if attempt == 3:
-                        raise RuntimeError(
-                            f"임베딩 생성 실패 (chunk {start}~{start + len(batch)}): {exc}"
-                        ) from exc
-                    time.sleep(2.0 * (attempt + 1))
+                    msg = str(exc).upper()
+                    is_rate = "429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg or "UNAVAILABLE" in msg
+                    if not is_rate or attempt == 7:
+                        raise RuntimeError(f"Parent 임베딩 생성 실패 ({len(done_map)}/{total}): {exc}") from exc
+                    wait_s = _parse_retry_seconds(exc, default_sec=35.0)
+                    if progress_callback:
+                        progress_callback(
+                            f"무료 티어 분당 한도 대기 중... {int(wait_s)}초 후 자동 재개 ({len(done_map)}/{total})",
+                            len(done_map) / total,
+                        )
+                    time.sleep(wait_s)
 
+            # Save checkpoint after every batch
+            cur_pids = [p for p in ordered_pids if p in done_map]
+            cur_mat = np.stack([done_map[p] for p in cur_pids]).astype(np.float16)
+            np.savez_compressed(
+                ckpt_path,
+                parent_ids=np.asarray(cur_pids),
+                embeddings=cur_mat,
+            )
             if progress_callback:
-                done = min(start + len(batch), total)
                 progress_callback(
-                    f"Gemini 벡터 임베딩 생성 중... ({done}/{total} 청크)",
-                    done / total,
+                    f"Parent 벡터 임베딩 생성 중... ({len(cur_pids)}/{total})",
+                    len(cur_pids) / total,
                 )
 
-        mat = np.asarray(vectors, dtype=np.float32)
-        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1.0, norms)
-        mat = mat / norms
+        # Finalize compact float16 parent_embeddings.npz
+        final_mat_f32 = np.stack([done_map[p] for p in ordered_pids]).astype(np.float32)
+        np.savez_compressed(
+            self.parent_embeddings_path,
+            parent_ids=np.asarray(ordered_pids),
+            embeddings=final_mat_f32.astype(np.float16),
+        )
+        if ckpt_path.exists():
+            ckpt_path.unlink()
 
-        self.embeddings = mat
-        np.savez_compressed(self.embeddings_path, embeddings=mat)
-
+        self.parent_embeddings = final_mat_f32
+        self.parent_id_order = ordered_pids
         self.manifest["has_embeddings"] = True
+        self.manifest["embedding_level"] = "parent"
         self.manifest["embed_model"] = model_name
-        self.manifest["embedding_dim"] = int(mat.shape[1])
+        self.manifest["embedding_dim"] = int(final_mat_f32.shape[1])
         with self.manifest_path.open("w", encoding="utf-8") as f:
             json.dump(self.manifest, f, ensure_ascii=False, indent=2)
 
         if progress_callback:
-            progress_callback("Gemini 벡터 인덱스 생성 완료", 1.0)
+            progress_callback("Parent 벡터 인덱스 생성 완료 (Hybrid 활성화)", 1.0)
         return self.manifest
+
+    def build_embeddings(
+        self,
+        api_key: str | None = None,
+        embed_model: str | None = None,
+        progress_callback: Callable[[str, float], None] | None = None,
+    ) -> dict:
+        """Default to compact Parent-level embeddings to stay fast and Free-Tier friendly."""
+        return self.build_parent_embeddings(
+            api_key=api_key,
+            embed_model=embed_model,
+            progress_callback=progress_callback,
+        )
 
     def search(
         self,
@@ -326,25 +485,33 @@ class PolicyRAGIndex:
         use_semantic: bool = True,
         dedup_parent: bool = True,
     ) -> tuple[list[RetrievedChunk], str]:
-        """Hybrid search (BM25 + Gemini Vector RRF) on child chunks with Parent-Child expansion."""
+        """Hybrid search (Domain-enriched BM25 + Parent/Child Gemini Vector RRF + Main-Contract Boost)."""
         if not self.is_loaded:
             return [], "unloaded"
 
         allowed_indices: set[int] | None = None
+        allowed_pids: set[str] | None = None
         if doc_filter or rider_filter:
             doc_set = set(doc_filter) if doc_filter else None
             rider_set = set(rider_filter) if rider_filter else None
-            allowed_indices = {
-                i
-                for i, c in enumerate(self.chunks)
-                if (doc_set is None or c.doc_name in doc_set)
-                and (rider_set is None or c.rider_name in rider_set)
-            }
+            allowed_indices = set()
+            allowed_pids = set()
+            for i, c in enumerate(self.chunks):
+                if (doc_set is None or c.doc_name in doc_set) and (
+                    rider_set is None or c.rider_name in rider_set
+                ):
+                    allowed_indices.add(i)
+                    allowed_pids.add(c.parent_id or c.chunk_id)
             if not allowed_indices:
                 return [], "empty_filter"
 
-        # 1) BM25 scores on child chunks
-        q_tokens = tokenize_korean(query)
+        # Enrich query with insurance domain synonyms for higher recall
+        enriched_query = expand_domain_synonyms(query)
+        wants_specific_rider = bool(rider_filter) or ("특약" in query)
+        wants_numeric_table = any(h in query for h in NUMERIC_INTENT_HINTS)
+
+        # 1) BM25 scores on child chunks, aggregated to best rank per parent_id
+        q_tokens = tokenize_korean(enriched_query)
         bm25_scores = (
             self.bm25.get_scores(q_tokens)
             if (self.bm25 and q_tokens)
@@ -352,7 +519,8 @@ class PolicyRAGIndex:
         )
         bm25_order = np.argsort(bm25_scores)[::-1]
 
-        bm25_ranks: dict[int, int] = {}
+        parent_bm25_rank: dict[str, int] = {}
+        parent_best_chunk: dict[str, PolicyChunk] = {}
         rank_counter = 0
         for idx in bm25_order:
             i = int(idx)
@@ -360,13 +528,17 @@ class PolicyRAGIndex:
                 continue
             if bm25_scores[i] <= 0:
                 break
-            rank_counter += 1
-            bm25_ranks[i] = rank_counter
-            if rank_counter >= 80:
-                break
+            c = self.chunks[i]
+            pid = c.parent_id or c.chunk_id
+            if pid not in parent_bm25_rank:
+                rank_counter += 1
+                parent_bm25_rank[pid] = rank_counter
+                parent_best_chunk[pid] = c
+                if rank_counter >= 80:
+                    break
 
-        # 2) Optional dense vector scores
-        vector_ranks: dict[int, int] = {}
+        # 2) Optional dense vector scores (Parent-level preferred, child-level fallback)
+        parent_vec_rank: dict[str, int] = {}
         mode = "BM25 키워드 검색"
         key = get_gemini_api_key(api_key)
         if use_semantic and self.has_embeddings and key:
@@ -375,45 +547,80 @@ class PolicyRAGIndex:
                 client = genai.Client(api_key=key)
                 resp = client.models.embed_content(
                     model=model_name,
-                    contents=query,
+                    contents=enriched_query,
                     config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
                 )
                 q_vec = np.asarray(resp.embeddings[0].values, dtype=np.float32)
                 norm = float(np.linalg.norm(q_vec))
                 if norm > 0:
                     q_vec = q_vec / norm
-                sims = self.embeddings @ q_vec
-                vec_order = np.argsort(sims)[::-1]
-                v_rank = 0
-                for idx in vec_order:
-                    i = int(idx)
-                    if allowed_indices is not None and i not in allowed_indices:
-                        continue
-                    v_rank += 1
-                    vector_ranks[i] = v_rank
-                    if v_rank >= 80:
-                        break
-                mode = "Hybrid 검색 (Gemini 벡터 + BM25)"
+
+                if self.has_parent_embeddings and self.parent_embeddings is not None:
+                    sims = self.parent_embeddings @ q_vec
+                    vec_order = np.argsort(sims)[::-1]
+                    v_rank = 0
+                    for idx in vec_order:
+                        pid = self.parent_id_order[int(idx)]
+                        if allowed_pids is not None and pid not in allowed_pids:
+                            continue
+                        v_rank += 1
+                        parent_vec_rank[pid] = v_rank
+                        if pid not in parent_best_chunk and pid in self._parent_to_first_chunk:
+                            parent_best_chunk[pid] = self._parent_to_first_chunk[pid]
+                        if v_rank >= 80:
+                            break
+                    mode = "Hybrid 검색 (Parent 벡터 + BM25)"
+                elif self.embeddings is not None:
+                    sims = self.embeddings @ q_vec
+                    vec_order = np.argsort(sims)[::-1]
+                    v_rank = 0
+                    for idx in vec_order:
+                        i = int(idx)
+                        if allowed_indices is not None and i not in allowed_indices:
+                            continue
+                        c = self.chunks[i]
+                        pid = c.parent_id or c.chunk_id
+                        if pid not in parent_vec_rank:
+                            v_rank += 1
+                            parent_vec_rank[pid] = v_rank
+                            if pid not in parent_best_chunk:
+                                parent_best_chunk[pid] = c
+                            if v_rank >= 80:
+                                break
+                    mode = "Hybrid 검색 (Gemini 벡터 + BM25)"
             except Exception:
                 mode = "BM25 키워드 검색 (임베딩 쿼리 폴백)"
 
-        # 3) Reciprocal Rank Fusion (RRF) with TOC demotion
+        # 3) Reciprocal Rank Fusion (RRF) + domain weighting (main contract, tables, TOC/summary)
         rrf_k = 60.0
-        candidate_ids = set(bm25_ranks.keys()) | set(vector_ranks.keys())
+        candidate_pids = set(parent_bm25_rank.keys()) | set(parent_vec_rank.keys())
         scored: list[RetrievedChunk] = []
 
-        for idx in candidate_ids:
+        for pid in candidate_pids:
+            chunk = parent_best_chunk.get(pid) or self._parent_to_first_chunk.get(pid)
+            if chunk is None:
+                continue
+
             score = 0.0
-            b_rank = bm25_ranks.get(idx)
-            v_rank = vector_ranks.get(idx)
+            b_rank = parent_bm25_rank.get(pid)
+            v_rank = parent_vec_rank.get(pid)
             if b_rank is not None:
                 score += 1.0 / (rrf_k + b_rank)
             if v_rank is not None:
-                score += 1.25 / (rrf_k + v_rank)
+                score += 1.30 / (rrf_k + v_rank)
 
-            chunk = self.chunks[idx]
+            # Domain weighting
             if chunk.is_toc:
-                score *= 0.30
+                score *= 0.25
+            elif chunk.section_type == "약관 가이드/요약서":
+                score *= 0.85
+            elif not wants_specific_rider and (
+                "주계약" in chunk.rider_name or "보통약관" in chunk.section_type
+            ):
+                score *= 1.18
+
+            if wants_numeric_table and chunk.has_table:
+                score *= 1.12
 
             scored.append(
                 RetrievedChunk(
@@ -426,23 +633,7 @@ class PolicyRAGIndex:
             )
 
         scored.sort(key=lambda r: r.score, reverse=True)
-
-        if not dedup_parent:
-            return scored[:top_k], mode
-
-        # Deduplicate by parent_id so LLM gets distinct full articles
-        deduped: list[RetrievedChunk] = []
-        seen_parents: set[str] = set()
-        for hit in scored:
-            pid = hit.chunk.parent_id or hit.chunk.chunk_id
-            if pid in seen_parents:
-                continue
-            seen_parents.add(pid)
-            deduped.append(hit)
-            if len(deduped) >= top_k:
-                break
-
-        return deduped, mode
+        return scored[:top_k], mode
 
     def expand_references(
         self,
@@ -456,7 +647,6 @@ class PolicyRAGIndex:
         existing_parents = {h.chunk.parent_id or h.chunk.chunk_id for h in hits}
         extras: list[RetrievedChunk] = []
 
-        # Prioritize appendix references (별표) first, then same-rider article references
         for hit in hits[:4]:
             c = hit.chunk
             if not c.references:

@@ -51,12 +51,12 @@ def main() -> int:
         if not api_key:
             print(
                 "\n[안내] GEMINI_API_KEY가 설정되지 않아 BM25 인덱스만 구축되었습니다.\n"
-                "       .env 파일에 GEMINI_API_KEY를 입력하거나 Streamlit UI에서 "
-                "'Gemini 벡터 임베딩 생성'을 눌러 하이브리드 검색을 활성화할 수 있습니다."
+                "       .env 파일에 GEMINI_API_KEY를 입력한 뒤 `uv run python -m src.ingest --embed-only`를\n"
+                "       실행하면 Parent 868개 벡터 임베딩(Hybrid 검색)이 429 자동 대기와 함께 안전하게 생성됩니다."
             )
             return 0
-        index.build_embeddings(api_key=api_key, progress_callback=_progress)
-        print("[완료] Gemini 벡터 임베딩 인덱스 저장 완료!")
+        index.build_parent_embeddings(api_key=api_key, progress_callback=_progress)
+        print("[완료] Parent 벡터 임베딩 인덱스(parent_embeddings.npz) 저장 완료!")
 
     return 0
 
