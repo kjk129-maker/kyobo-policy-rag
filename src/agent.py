@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 
 from google import genai
@@ -60,6 +61,68 @@ class PolicyQAAgent:
         self.index = index
         self.api_key = get_gemini_api_key(api_key)
         self.chat_model = get_chat_model(chat_model)
+
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        msg = str(exc).upper()
+        return any(
+            code in msg
+            for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "OVERLOADED", "DEADLINE_EXCEEDED")
+        )
+
+    def _fallback_models(self, client: genai.Client) -> list[str]:
+        candidates = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-pro", "gemini-3-flash-preview"]
+        fallbacks = [m for m in candidates if m != self.chat_model]
+        try:
+            skip = ("embed", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa")
+            for m in client.models.list():
+                short = (getattr(m, "name", "") or "").removeprefix("models/")
+                if short.startswith("gemini-") and short != self.chat_model and short not in fallbacks:
+                    if not any(sk in short.lower() for sk in skip):
+                        actions = [str(a).lower() for a in (getattr(m, "supported_actions", None) or [])]
+                        if not actions or any("generatecontent" in a for a in actions):
+                            fallbacks.append(short)
+        except Exception:
+            pass
+        return fallbacks[:3]
+
+    def _generate_with_retry(
+        self,
+        client: genai.Client,
+        contents: str,
+        config: types.GenerateContentConfig,
+    ) -> tuple[object, str]:
+        """Call generate_content with automatic retry on 503/429 and fallback to another Gemini model."""
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                resp = client.models.generate_content(
+                    model=self.chat_model,
+                    contents=contents,
+                    config=config,
+                )
+                return resp, self.chat_model
+            except Exception as exc:
+                last_exc = exc
+                if not self._is_transient_error(exc):
+                    raise
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+
+        # Primary model stayed overloaded -> try alternate available Gemini models
+        for fb_model in self._fallback_models(client):
+            try:
+                resp = client.models.generate_content(
+                    model=fb_model,
+                    contents=contents,
+                    config=config,
+                )
+                return resp, f"{fb_model} (혼잡 자동 전환)"
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        raise last_exc if last_exc is not None else RuntimeError("Gemini 응답 생성에 실패했습니다.")
 
     def _plan_queries(
         self,
@@ -418,8 +481,8 @@ class PolicyQAAgent:
 
 위 [참고 약관 발췌]를 근거로 답변하되, 약관 원문을 길게 나열하지 말고 반드시 `### 💡 핵심 답변`에서 질문에 대한 직접적인 답(결론·가능 여부·핵심 수치)을 맨 먼저 명확하게 제시해 주세요."""
 
-        resp = client.models.generate_content(
-            model=self.chat_model,
+        resp, used_model = self._generate_with_retry(
+            client=client,
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
@@ -433,7 +496,7 @@ class PolicyQAAgent:
             sources=sources,
             search_queries=queries,
             retrieval_mode=retrieval_mode,
-            model_used=self.chat_model,
+            model_used=used_model,
             target_docs=target_docs or available_docs,
             reranked=reranked,
             expanded_ref_count=expanded_ref_count,
