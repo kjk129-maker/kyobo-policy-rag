@@ -70,21 +70,37 @@ class PolicyQAAgent:
             for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "OVERLOADED", "DEADLINE_EXCEEDED")
         )
 
+    @staticmethod
+    def _is_not_found_error(exc: Exception) -> bool:
+        msg = str(exc).upper()
+        return "404" in msg or "NOT_FOUND" in msg
+
     def _fallback_models(self, client: genai.Client) -> list[str]:
-        candidates = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-pro", "gemini-3-flash-preview"]
-        fallbacks = [m for m in candidates if m != self.chat_model]
+        """Discover actually available generateContent Gemini models from the user's API key."""
+        available: list[str] = []
+        skip = ("embed", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa", "preview")
         try:
-            skip = ("embed", "imagen", "veo", "tts", "audio", "robotics", "computer-use", "aqa")
             for m in client.models.list():
                 short = (getattr(m, "name", "") or "").removeprefix("models/")
-                if short.startswith("gemini-") and short != self.chat_model and short not in fallbacks:
-                    if not any(sk in short.lower() for sk in skip):
-                        actions = [str(a).lower() for a in (getattr(m, "supported_actions", None) or [])]
-                        if not actions or any("generatecontent" in a for a in actions):
-                            fallbacks.append(short)
+                if not short.startswith("gemini-") or short == self.chat_model:
+                    continue
+                if any(sk in short.lower() for sk in skip):
+                    continue
+                actions = [str(a).lower() for a in (getattr(m, "supported_actions", None) or [])]
+                if actions and not any("generatecontent" in a for a in actions):
+                    continue
+                available.append(short)
         except Exception:
             pass
-        return fallbacks[:3]
+
+        preferred_order = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-pro", "gemini-2.5-flash"]
+        ordered = [m for m in preferred_order if m in available]
+        for m in sorted(available, reverse=True):
+            if m not in ordered:
+                ordered.append(m)
+        if not ordered and self.chat_model != "gemini-3.5-flash-lite":
+            ordered = ["gemini-3.5-flash-lite"]
+        return ordered[:4]
 
     def _generate_with_retry(
         self,
@@ -92,8 +108,8 @@ class PolicyQAAgent:
         contents: str,
         config: types.GenerateContentConfig,
     ) -> tuple[object, str]:
-        """Call generate_content with automatic retry on 503/429 and fallback to another Gemini model."""
-        last_exc: Exception | None = None
+        """Call generate_content with automatic retry on 503/429 and live-discovered model fallback."""
+        primary_exc: Exception | None = None
         for attempt in range(3):
             try:
                 resp = client.models.generate_content(
@@ -103,26 +119,36 @@ class PolicyQAAgent:
                 )
                 return resp, self.chat_model
             except Exception as exc:
-                last_exc = exc
+                primary_exc = exc
+                if self._is_not_found_error(exc):
+                    break  # Immediately try available fallback models
                 if not self._is_transient_error(exc):
                     raise
                 if attempt < 2:
                     time.sleep(1.5 * (attempt + 1))
 
-        # Primary model stayed overloaded -> try alternate available Gemini models
+        # Primary model unavailable or overloaded -> try verified available Gemini models
         for fb_model in self._fallback_models(client):
-            try:
-                resp = client.models.generate_content(
-                    model=fb_model,
-                    contents=contents,
-                    config=config,
-                )
-                return resp, f"{fb_model} (혼잡 자동 전환)"
-            except Exception as exc:
-                last_exc = exc
-                continue
+            for attempt in range(2):
+                try:
+                    resp = client.models.generate_content(
+                        model=fb_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    return resp, f"{fb_model} (자동 전환)"
+                except Exception as exc:
+                    if self._is_transient_error(exc) and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
 
-        raise last_exc if last_exc is not None else RuntimeError("Gemini 응답 생성에 실패했습니다.")
+        if primary_exc is not None and self._is_transient_error(primary_exc):
+            raise RuntimeError(
+                "현재 Google Gemini 무료 서버에 일시적으로 요청이 몰려 응답이 지연되고 있습니다. "
+                "10~20초 뒤에 다시 질문해 주세요."
+            ) from primary_exc
+        raise primary_exc if primary_exc is not None else RuntimeError("Gemini 응답 생성에 실패했습니다.")
 
     def _plan_queries(
         self,
