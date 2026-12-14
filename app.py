@@ -251,8 +251,9 @@ def main() -> None:
                     f"`특약/구분 {d.get('num_riders', 0)}개` · `Parent {d.get('num_parents', 0)}` / `Child {d['num_chunks']}`"
                 )
             st.caption(
-                "검색 엔진: ✅ 한국어 BM25 + Parent-Child + 별표 상호참조"
-                + (" + Gemini 벡터 Hybrid" if index.has_embeddings else " + Gemini Reranking")
+                "검색 엔진: ✅ 도메인 동의어 + 주계약 우선 BM25 + Parent-Child + 별표 상호참조"
+                + (" + Parent 벡터 Hybrid" if index.has_parent_embeddings else (" + Gemini 벡터 Hybrid" if index.has_embeddings else ""))
+                + " + Gemini Reranking"
             )
 
             selected_docs = st.multiselect(
