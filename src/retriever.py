@@ -147,6 +147,7 @@ class PolicyRAGIndex:
         self.bm25: BM25Okapi | None = None
         self._scoped_lookup: dict[tuple[str, str, str], PolicyChunk] = {}
         self._doc_lookup: dict[tuple[str, str], PolicyChunk] = {}
+        self._rider_articles: dict[tuple[str, str], list[PolicyChunk]] = {}
 
     @property
     def is_loaded(self) -> bool:
@@ -195,7 +196,9 @@ class PolicyRAGIndex:
         self._scoped_lookup.clear()
         self._doc_lookup.clear()
         self._parent_to_first_chunk.clear()
+        self._rider_articles.clear()
 
+        seen_rider_pids: set[str] = set()
         for c in self.chunks:
             pid = c.parent_id or c.chunk_id
             if pid not in self._parent_to_first_chunk:
@@ -208,6 +211,9 @@ class PolicyRAGIndex:
             dk = (c.doc_name, c.article_key)
             if dk not in self._doc_lookup:
                 self._doc_lookup[dk] = c
+            if pid not in seen_rider_pids:
+                seen_rider_pids.add(pid)
+                self._rider_articles.setdefault((c.doc_name, c.rider_name), []).append(c)
 
     def get_parent_text(self, chunk: PolicyChunk) -> str:
         if chunk.parent_id and chunk.parent_id in self.parents:
@@ -638,16 +644,37 @@ class PolicyRAGIndex:
     def expand_references(
         self,
         hits: list[RetrievedChunk],
-        max_extra: int = 3,
+        max_extra: int = 4,
     ) -> list[RetrievedChunk]:
-        """Automatically pull in cross-referenced 별표 / 제N조 clauses cited by top hits."""
+        """Automatically pull in cross-referenced 별표 / 제N조 clauses AND companion clauses (세부규정·면책·한도)."""
         if not hits or max_extra <= 0:
             return hits
 
         existing_parents = {h.chunk.parent_id or h.chunk.chunk_id for h in hits}
         extras: list[RetrievedChunk] = []
 
-        for hit in hits[:4]:
+        def _try_add(target: PolicyChunk | None, score: float, reason: str) -> bool:
+            if target is None or len(extras) >= max_extra:
+                return False
+            t_pid = target.parent_id or target.chunk_id
+            if t_pid in existing_parents:
+                return False
+            existing_parents.add(t_pid)
+            extras.append(
+                RetrievedChunk(
+                    chunk=target,
+                    score=score,
+                    parent_text=self.get_parent_text(target),
+                    is_reference=True,
+                    referenced_by=reason,
+                )
+            )
+            return True
+
+        # Pass 1: Explicit cross-references (별표 N, 제N조) across top 6 hits
+        for hit in hits[:6]:
+            if len(extras) >= max_extra:
+                break
             c = hit.chunk
             if not c.references:
                 continue
@@ -658,30 +685,28 @@ class PolicyRAGIndex:
             for ref_key in ordered_refs:
                 if len(extras) >= max_extra:
                     break
-                target: PolicyChunk | None = None
                 if ref_key.startswith("별표"):
                     target = self._doc_lookup.get((c.doc_name, ref_key))
                 else:
                     target = self._scoped_lookup.get((c.doc_name, c.rider_name, ref_key))
                     if target is None:
                         target = self._doc_lookup.get((c.doc_name, ref_key))
+                _try_add(target, hit.score * 0.78, f"{c.article} (p.{c.page_start}) → {ref_key}")
 
-                if target is None:
-                    continue
-                t_pid = target.parent_id or target.chunk_id
-                if t_pid in existing_parents:
-                    continue
-                existing_parents.add(t_pid)
-                extras.append(
-                    RetrievedChunk(
-                        chunk=target,
-                        score=hit.score * 0.75,
-                        parent_text=self.get_parent_text(target),
-                        is_reference=True,
-                        referenced_by=f"{c.article} (p.{c.page_start}) → {ref_key}",
-                    )
-                )
+        # Pass 2: Companion clauses (짝 조항) in the same rider/contract
+        # e.g., 지급사유/보상내용 -> 세부규정, 지급하지 않는 사유(면책), 한도
+        companion_keywords = ("세부규정", "지급하지 않는", "보상하지 않는", "한도")
+        for hit in hits[:4]:
             if len(extras) >= max_extra:
                 break
+            c = hit.chunk
+            if not any(k in c.article for k in ("지급사유", "보상내용", "진단확정", "정의")):
+                continue
+            siblings = self._rider_articles.get((c.doc_name, c.rider_name), [])
+            for sib in siblings:
+                if len(extras) >= max_extra:
+                    break
+                if any(ck in sib.article for ck in companion_keywords):
+                    _try_add(sib, hit.score * 0.72, f"{c.article} 연관 조항")
 
         return hits + extras

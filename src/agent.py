@@ -22,13 +22,14 @@ SYSTEM_INSTRUCTION = """당신은 생명보험사 약관 전문 AI 상담사입�
 - 항목이 여러 개(예: 제자리암·경계성종양·갑상선암 등)라면 핵심 결론을 **한눈에 보는 요약 표 또는 짧은 불릿**으로 바로 정리하세요.
 
 ### 📋 세부 조건 및 주의사항
-- 핵심 답변에 영향을 주는 핵심 조건(지급 요건, 자기부담금·공제금액, 연간 한도, 면책·감액 기간, 주계약 vs 특약 차이, 보상 제외 사유)만 **핵심 위주로 간결하게** 정리하세요.
+- 핵심 답변에 영향을 주는 핵심 조건(지급 요건, 자기부담금·공제금액, 연간 한도, 면책·감액 기간, 주계약 vs 특약 차이, 보상 제외 사유)만 **핵심 위주로 간결하게** 정리하고, 각 항목 끝에 관련 `[조항명, p.쪽수]`를 짧게 병기하세요.
 - 약관 문장을 그대로 길게 복사해 붙이지 말고, 실무적으로 이해하기 쉽게 풀어 쓰세요.
 - 비교 질문이면 마크다운 표로 항목별 차이를 명확히 비교하세요.
 - **실무 계산 예시**: 질문이 자기부담금·공제비율·연간 한도·감액(50%) 등과 관련 있다면, 약관 수치만을 바탕으로 **🧮 계산 예시 1줄**(예: *진료비 10만원 발생 시 → 3만원 vs 30%(3만원) 중 큰 3만원 공제 후 7만원 지급*)을 덧붙여 직관적으로 이해할 수 있게 하세요.
 
 ### 📌 근거 조항
-- 답변의 근거가 된 조항을 `[상품명 > 주계약/특약명 > 조항 | p.쪽수]` 형식으로 간결하게 나열하세요.
+- 답변에 실제로 근거가 된 **주계약 본문 조항, 관련 특약 조항, 세부규정·단서/면책 조항, 별표**를 빠짐없이(관련 조항이 여러 개라면 최소 3~6개까지 폭넓게) 아래 형식으로 모두 정리하세요:
+  - `[상품명 > 주계약/특약명 > 조항 | p.쪽수]`: 해당 조항이 규정하는 핵심 내용 1줄 요약
 
 [정확성 원칙]
 1. 제공된 [참고 약관 발췌]에 없는 수치·조건·특약 내용은 절대 추측하지 마세요. 발췌에 근거가 부족하면 "제공된 약관 발췌에서는 해당 내용이 확인되지 않습니다"라고 핵심 답변에 솔직히 밝히고, 확인이 필요한 조항/특약을 안내하세요.
@@ -343,8 +344,12 @@ class PolicyQAAgent:
             indices = data.get("selected_indices", [])
             chosen: list[RetrievedChunk] = []
             seen: set[int] = set()
-            for idx in indices:
-                if isinstance(idx, int) and 0 <= idx < len(candidates) and idx not in seen:
+            for raw_idx in indices:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(candidates) and idx not in seen:
                     seen.add(idx)
                     chosen.append(candidates[idx])
                     if len(chosen) >= top_k:
@@ -424,7 +429,7 @@ class PolicyQAAgent:
         history: list[dict] | None = None,
         doc_filter: list[str] | None = None,
         rider_filter: list[str] | None = None,
-        top_k: int = 8,
+        top_k: int = 10,
         use_semantic: bool = True,
         use_rerank: bool = True,
         expand_refs: bool = True,
@@ -483,11 +488,11 @@ class PolicyQAAgent:
         else:
             sources = candidates[:top_k]
 
-        # 4) Cross-Reference Auto-Expansion (별표 / 제N조)
+        # 4) Cross-Reference & Companion Clause Auto-Expansion (별표 / 제N조 / 세부규정·면책·한도)
         expanded_ref_count = 0
         if expand_refs:
             before_cnt = len(sources)
-            sources = self.index.expand_references(sources, max_extra=2)
+            sources = self.index.expand_references(sources, max_extra=4)
             expanded_ref_count = len(sources) - before_cnt
 
         # 5) Build grounded prompt using full Parent clause text
