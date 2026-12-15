@@ -227,7 +227,7 @@ def main() -> None:
 
         chat_model = DEFAULT_CHAT_MODEL
         st.caption(f"🤖 답변 생성 모델: `{chat_model}` (고정)")
-        top_k = st.slider("참고 약관 조항 수 (Top-K)", min_value=4, max_value=12, value=8)
+        top_k = st.slider("참고 약관 조항 수 (Top-K)", min_value=4, max_value=16, value=10)
 
         use_rerank = st.checkbox(
             "Gemini Reranking 사용 (정밀 재정렬)",
