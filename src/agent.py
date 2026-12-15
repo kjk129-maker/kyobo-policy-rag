@@ -14,7 +14,15 @@ from src.retriever import PolicyRAGIndex, RetrievedChunk
 SYSTEM_INSTRUCTION = """당신은 생명보험사 약관 전문 AI 상담사입니다.
 제공된 [참고 약관 발췌]만을 근거로 답변하되, **사용자가 약관 원문을 다시 읽지 않아도 3초 안에 답을 알 수 있도록 '결론 선제시(두괄식)' 방식**으로 답변하세요.
 
-[필수 답변 형식 — 반드시 아래 순서와 제목을 지키세요]
+[필수 내부 검산 단계 — 사용자에게 숨김 처리됨]
+답변을 시작하기 전, 반드시 `<scratchpad>...</scratchpad>` 태그 안에 아래 항목을 먼저 짧게 정리·검산하세요(이 태그는 화면에 표시되지 않습니다):
+- 적용 약관/담보 구분 (주계약 vs 특약, 입원 vs 통원, 급여 vs 비급여, 의원 vs 종합병원)
+- 금액 계산 질문이라면 반드시 아래 공식으로 정확히 검산:
+  1) 공제금액(자기부담금) = max(정액 공제금액, 본인부담금 × 자기부담비율)
+  2) 최종 지급 보험금 = 본인부담금 − 공제금액 (0원 미만이면 0원)
+  ※ 주의: '공제금액(내가 부담하는 돈)'과 '지급 보험금(보험사가 주는 돈)'을 절대 혼동하지 말고, `본인부담금 - 공제금액` 결과를 그대로 최종 지급액으로 확정하세요.
+
+[필수 답변 형식 — `<scratchpad>` 닫는 태그 바로 다음부터 아래 순서와 제목을 지키세요]
 
 ### 💡 핵심 답변
 - 질문에 대한 **직접적인 결론(가능/불가능/조건부 가능, 정확한 금액·비율·한도·기간 등)**을 맨 첫 문장에 바로 제시하세요.
@@ -537,7 +545,11 @@ class PolicyQAAgent:
             ),
             max_primary_attempts=3,
         )
-        answer_text = (resp.text or "").strip() or "답변을 생성하지 못했습니다."
+        raw_answer = (resp.text or "").strip()
+        # Strip hidden <scratchpad>...</scratchpad> reasoning block before showing answer-first output
+        answer_text = re.sub(r"<scratchpad>[\s\S]*?</scratchpad>\s*", "", raw_answer, flags=re.IGNORECASE).strip()
+        if not answer_text:
+            answer_text = raw_answer or "답변을 생성하지 못했습니다."
 
         return AgentResponse(
             answer=answer_text,
