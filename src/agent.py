@@ -207,7 +207,7 @@ class PolicyQAAgent:
                 client=client,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    temperature=0.1,
+                    temperature=0.0,
                     response_mime_type="application/json",
                 ),
                 max_primary_attempts=1,
@@ -533,7 +533,7 @@ class PolicyQAAgent:
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
-                temperature=0.2,
+                temperature=0.0,
             ),
             max_primary_attempts=3,
         )

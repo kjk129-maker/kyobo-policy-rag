@@ -15,6 +15,30 @@ ARTICLE_RE = re.compile(
     r"^\s*(제\s*\d+\s*조(?:의\s*\d+)?\s*(?:\([^)\n]{1,65}\)|\[[^\]\n]{1,65}\])?)",
     re.MULTILINE,
 )
+LEGAL_LAW_END_RE = re.compile(r"(?:법|령|규칙|고시|조례|기준)[」』'\"\)\s]*$|동법\s*$")
+
+
+def _is_real_article_heading(line: str, art_m: re.Match, prev_line: str) -> bool:
+    """Distinguish a real policy article heading from an in-sentence legal citation (e.g., 국민건강보험법 제42조에 의한)."""
+    if TOC_DOTS_RE.search(line) or line.lstrip().startswith("|"):
+        return False
+
+    # 1) Previous line ends with a law name (e.g., 「국민건강보험법」, 「의료법」, 동법)
+    if prev_line and LEGAL_LAW_END_RE.search(prev_line.strip()):
+        return False
+
+    # 2) Anything substantial after the matched "제N조 (제목)" means it's an in-sentence citation
+    remainder = line[art_m.end() :].strip()
+    if remainder:
+        return False
+
+    # 3) Bare "제42조" without title parentheses is usually a wrapped citation unless preceded by empty/chapter/sentence end
+    matched = art_m.group(1).strip()
+    if "(" not in matched and "[" not in matched:
+        if prev_line and not re.search(r"(?:다\.|니다\.|함\.|음\.|관\s+\S+|약관)$", prev_line.strip()):
+            return False
+
+    return True
 CHAPTER_RE = re.compile(r"^\s*(제\s*\d+\s*관[^\n]{0,55})", re.MULTILINE)
 APPENDIX_RE = re.compile(r"^\s*(【?\s*별\s*표\s*\d+(?:-\d+)?\s*】?[^\n]{0,65})", re.MULTILINE)
 RIDER_TITLE_RE = re.compile(
@@ -672,6 +696,7 @@ def parse_policy_pdf(
                     )
             buffer = []
 
+        prev_nonempty_line = ""
         for line in lines:
             chap_m = CHAPTER_RE.match(line)
             if chap_m and len(line) <= 65:
@@ -689,7 +714,7 @@ def parse_policy_pdf(
                 buf_chapter = current_chapter
                 buf_article = current_article
                 buffer.append(line)
-            elif art_m and not TOC_DOTS_RE.search(line) and not line.lstrip().startswith("|"):
+            elif art_m and _is_real_article_heading(line, art_m, prev_nonempty_line):
                 flush_buffer()
                 current_article = re.sub(r"\s+", " ", art_m.group(1)).strip()
                 buf_rider = current_rider
@@ -699,6 +724,9 @@ def parse_policy_pdf(
                 buffer.append(line)
             else:
                 buffer.append(line)
+
+            if line.strip():
+                prev_nonempty_line = line.strip()
 
         flush_buffer()
 

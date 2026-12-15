@@ -314,7 +314,7 @@ class PolicyRAGIndex:
             json.dump(self.parents, f, ensure_ascii=False)
 
         self.manifest = {
-            "schema_version": 2,
+            "schema_version": 3,
             "documents": docs_meta,
             "total_chunks": len(self.chunks),
             "total_parents": len(self.parents),
