@@ -507,7 +507,29 @@ class PolicyQAAgent:
             sources = self.index.expand_references(sources, max_extra=4)
             expanded_ref_count = len(sources) - before_cnt
 
-        # 5) Build grounded prompt using full Parent clause text
+        # 5) Build grounded prompt using structured benefit table rows + full Parent clause text
+        structured_rows = self.index.search_benefit_tables(
+            query=question,
+            doc_filter=target_docs,
+            rider_filter=rider_filter,
+            top_k=4,
+        )
+        structured_section = ""
+        if structured_rows:
+            s_lines = []
+            for s_idx, row in enumerate(structured_rows, 1):
+                tiers_txt = (
+                    " / ".join(f"{t['period']}: {t['amount']}" for t in row.get("payout_tiers", []))
+                    if row.get("payout_tiers")
+                    else row.get("payout_raw", "")
+                )
+                basis = f" (기준: {row['basis_amount']})" if row.get("basis_amount") else ""
+                s_lines.append(
+                    f"- [표 {s_idx}] {row['product_name']} > {row['rider_name']} > {row['appendix_or_article']} | p.{row['page_num']}{basis}\n"
+                    f"  항목: {row['benefit_name']} | 지급/공제: {tiers_txt}"
+                )
+            structured_section = "[구조화 지급/공제표]\n" + "\n".join(s_lines) + "\n\n"
+
         context_blocks: list[str] = []
         for idx, hit in enumerate(sources, 1):
             c = hit.chunk
@@ -529,7 +551,7 @@ class PolicyQAAgent:
             for m in recent_turns
         )
 
-        user_prompt = f"""[참고 약관 발췌]
+        user_prompt = f"""{structured_section}[참고 약관 발췌]
 {context_str}
 
 [이전 대화 요약]

@@ -9,13 +9,55 @@ from typing import Callable
 import pymupdf
 
 from src.config import CHUNK_MAX_CHARS, CHUNK_OVERLAP_CHARS
+from src.table_extractor import (
+    extract_precision_tables,
+    is_key_benefit_table_page,
+    parse_structured_benefit_rows,
+)
 
 # Structural regexes
 ARTICLE_RE = re.compile(
-    r"^\s*(제\s*\d+\s*조(?:의\s*\d+)?\s*(?:\([^)\n]{1,65}\)|\[[^\]\n]{1,65}\])?)",
+    r"^\s*(제\s*\d+\s*조(?:의\s*\d+)?\s*(?:\((?:[^()\n]|\([^()\n]*\)){1,95}\)|\[(?:[^\[\]\n]|\[[^\[\]\n]*\]){1,95}\])?)",
     re.MULTILINE,
 )
+ARTICLE_OPEN_PAREN_RE = re.compile(r"^\s*제\s*\d+\s*조(?:의\s*\d+)?\s*\(")
 LEGAL_LAW_END_RE = re.compile(r"(?:법|령|규칙|고시|조례|기준)[」』'\"\)\s]*$|동법\s*$")
+
+
+def _try_match_wrapped_article(lines: list[str], line_idx: int, prev_line: str) -> tuple[str | None, int]:
+    """Match a 2-3 line wrapped article heading with balanced (possibly nested) parentheses."""
+    line = lines[line_idx].strip()
+    if not ARTICLE_OPEN_PAREN_RE.match(line):
+        return None, 0
+    if TOC_DOTS_RE.search(line) or line.lstrip().startswith("|"):
+        return None, 0
+    if prev_line and LEGAL_LAW_END_RE.search(prev_line.strip()):
+        return None, 0
+    if line.count("(") <= line.count(")"):
+        return None, 0
+
+    combined = line
+    consumed = 0
+    for j in range(line_idx + 1, min(line_idx + 3, len(lines))):
+        nxt = lines[j].strip()
+        if not nxt:
+            continue
+        if TOC_DOTS_RE.search(nxt) or nxt.lstrip().startswith("|"):
+            return None, 0
+        combined = f"{combined} {nxt}"
+        consumed = j - line_idx
+        if combined.count("(") == combined.count(")"):
+            break
+
+    if combined.count("(") != combined.count(")"):
+        return None, 0
+
+    m = ARTICLE_RE.match(combined)
+    if not m:
+        return None, 0
+    if not _is_real_article_heading(combined, m, prev_line):
+        return None, 0
+    return re.sub(r"\s+", " ", m.group(1)).strip(), consumed
 
 
 def _is_real_article_heading(line: str, art_m: re.Match, prev_line: str) -> bool:
@@ -485,22 +527,56 @@ def _render_table_markdown(
 def _extract_page_content(
     page: pymupdf.Page,
     prev_table_header: list[str] | None,
-) -> tuple[str, bool, list[str] | None]:
-    """Extract clean page text with restored spacing and inline Markdown tables."""
+) -> tuple[str, bool, list[str] | None, list[dict]]:
+    """Extract clean page text with restored spacing, precision Markdown tables, and raw structured tables."""
     lines = _extract_rawdict_lines(page)
     if not lines:
-        return "", False, None
+        return "", False, None, []
+
+    quick_text = "\n".join(ln["text"] for ln in lines)
+
+    # Use PyMuPDF precision table extraction ONLY on key payout/deductible/coverage table pages
+    precision_tables: list[dict] = []
+    if is_key_benefit_table_page(quick_text):
+        try:
+            precision_tables = extract_precision_tables(page, quick_text)
+        except Exception:
+            precision_tables = []
+
+    if precision_tables:
+        flow_lines: list[dict] = []
+        for ln in lines:
+            in_tbl = any(
+                tb["bbox"][0] - 3.0 <= ln["cx"] <= tb["bbox"][2] + 3.0
+                and tb["bbox"][1] - 3.0 <= ln["cy"] <= tb["bbox"][3] + 3.0
+                for tb in precision_tables
+            )
+            if not in_tbl:
+                flow_lines.append(ln)
+
+        items: list[tuple[float, float, str]] = [
+            (ln["bbox"][1], ln["bbox"][0], ln["text"]) for ln in flow_lines
+        ]
+        page_has_table = False
+        for tb in precision_tables:
+            md = tb["markdown"]
+            if md and "| --- |" in md:
+                page_has_table = True
+                items.append((tb["bbox"][1], 0.0, "\n" + md + "\n"))
+
+        items.sort(key=lambda x: (round(x[0], 1), x[1]))
+        combined = "\n".join(it[2] for it in items)
+        combined = re.sub(r"\n{3,}", "\n\n", combined).strip()
+        return combined, page_has_table, None, precision_tables
 
     tables = _detect_table_grids(page)
     if not tables:
-        # Sort lines in reading order (handle simple 2-column pages if present)
         ordered = _sort_reading_order(lines, float(page.rect.width))
         text = "\n".join(ln["text"] for ln in ordered)
-        return re.sub(r"\n{3,}", "\n\n", text).strip(), False, None
+        return re.sub(r"\n{3,}", "\n\n", text).strip(), False, None, []
 
-    # Partition lines into table-contained lines vs normal flow lines
     table_line_buckets: list[list[dict]] = [[] for _ in tables]
-    flow_lines: list[dict] = []
+    flow_lines = []
 
     for ln in lines:
         placed = False
@@ -513,8 +589,7 @@ def _extract_page_content(
         if not placed:
             flow_lines.append(ln)
 
-    # Render each table and interleave with flow lines by y-coordinate
-    items: list[tuple[float, float, str]] = []
+    items = []
     for ln in flow_lines:
         items.append((ln["bbox"][1], ln["bbox"][0], ln["text"]))
 
@@ -536,7 +611,7 @@ def _extract_page_content(
     items.sort(key=lambda x: (round(x[0], 1), x[1]))
     combined = "\n".join(it[2] for it in items)
     combined = re.sub(r"\n{3,}", "\n\n", combined).strip()
-    return combined, page_has_table, last_header
+    return combined, page_has_table, last_header, []
 
 
 def _sort_reading_order(lines: list[dict], page_w: float) -> list[dict]:
@@ -757,10 +832,10 @@ def _split_child_segments(text: str, max_chars: int = CHILD_MAX_CHARS, overlap: 
 def parse_policy_pdf(
     pdf_path: Path,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> tuple[list[PolicyChunk], dict[str, str], dict]:
-    """Parse a life insurance policy PDF into Parent-Child chunks with tables, TOC hierarchy, and cross-references.
+) -> tuple[list[PolicyChunk], dict[str, str], list[dict], dict]:
+    """Parse a life insurance policy PDF into Parent-Child chunks, structured benefit tables, and metadata.
 
-    Returns (child_chunks, parent_texts_map, doc_meta).
+    Returns (child_chunks, parent_texts_map, benefit_table_rows, doc_meta).
     """
     doc_name = format_doc_name(pdf_path)
     doc_id = compute_file_hash(pdf_path)
@@ -770,6 +845,7 @@ def parse_policy_pdf(
     toc_map = _build_toc_page_map(doc)
 
     blocks: list[dict] = []
+    benefit_rows: list[dict] = []
     current_rider = "주계약/보통약관"
     current_section = "보통약관/주계약"
     current_chapter = ""
@@ -780,7 +856,9 @@ def parse_policy_pdf(
     for page_idx in range(total_pages):
         page_num = page_idx + 1
         page = doc[page_idx]
-        cleaned, page_has_table, prev_table_header = _extract_page_content(page, prev_table_header)
+        cleaned, page_has_table, prev_table_header, precision_tables = _extract_page_content(
+            page, prev_table_header
+        )
         if page_has_table:
             table_pages_count += 1
 
@@ -886,7 +964,13 @@ def parse_policy_pdf(
             buffer = []
 
         prev_nonempty_line = ""
+        skip_until = -1
         for line_idx, line in enumerate(lines):
+            if line_idx <= skip_until:
+                if line.strip():
+                    prev_nonempty_line = line.strip()
+                continue
+
             # Peek next 1-2 non-empty lines for standalone appendix titles
             next_nonempty_line = ""
             for j in range(line_idx + 1, len(lines)):
@@ -929,7 +1013,6 @@ def parse_policy_pdf(
             elif art_m and _is_real_article_heading(line, art_m, prev_nonempty_line):
                 flush_buffer()
                 if current_section == "별표":
-                    # Stay in 별표 if inside common attachment, otherwise switch back when real policy article starts
                     if "별첨" not in current_rider and "장해분류표" not in current_rider:
                         current_section = "특별약관" if "특약" in current_rider else "보통약관/주계약"
                 current_article = re.sub(r"\s+", " ", art_m.group(1)).strip()
@@ -938,6 +1021,22 @@ def parse_policy_pdf(
                 buf_chapter = current_chapter
                 buf_article = current_article
                 buffer.append(line)
+            elif not app_m:
+                wrapped_title, extra_consumed = _try_match_wrapped_article(lines, line_idx, prev_nonempty_line)
+                if wrapped_title:
+                    flush_buffer()
+                    if current_section == "별표":
+                        if "별첨" not in current_rider and "장해분류표" not in current_rider:
+                            current_section = "특별약관" if "특약" in current_rider else "보통약관/주계약"
+                    current_article = wrapped_title
+                    buf_rider = current_rider
+                    buf_section = current_section
+                    buf_chapter = current_chapter
+                    buf_article = current_article
+                    buffer.append(wrapped_title)
+                    skip_until = line_idx + extra_consumed
+                else:
+                    buffer.append(line)
             else:
                 buffer.append(line)
 
@@ -945,6 +1044,20 @@ def parse_policy_pdf(
                 prev_nonempty_line = line.strip()
 
         flush_buffer()
+
+        # Extract structured payout/deductible JSON rows using the finalized article/appendix label for this page
+        if precision_tables and current_section != "부록/법령":
+            benefit_rows.extend(
+                parse_structured_benefit_rows(
+                    doc_id=doc_id,
+                    product_name=doc_name,
+                    rider_name=current_rider,
+                    appendix_or_article=current_article,
+                    page_num=page_num,
+                    page_text=cleaned,
+                    extracted_tables=precision_tables,
+                )
+            )
 
     doc.close()
 
@@ -1015,7 +1128,8 @@ def parse_policy_pdf(
         "table_pages": table_pages_count,
         "num_parents": len(parents),
         "num_chunks": len(chunks),
+        "num_benefit_rows": len(benefit_rows),
         "num_riders": len(unique_riders),
         "toc_bookmarks": len(toc_map) > 0,
     }
-    return chunks, parents, doc_meta
+    return chunks, parents, benefit_rows, doc_meta

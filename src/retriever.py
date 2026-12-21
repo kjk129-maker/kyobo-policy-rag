@@ -13,6 +13,7 @@ from google.genai import types
 from rank_bm25 import BM25Okapi
 
 from src.config import (
+    BENEFIT_TABLES_PATH,
     CHUNKS_PATH,
     EMBED_BATCH_SIZE,
     EMBEDDINGS_PATH,
@@ -130,12 +131,14 @@ class PolicyRAGIndex:
         self.index_dir = index_dir
         self.chunks_path = index_dir / CHUNKS_PATH.name
         self.parents_path = index_dir / PARENTS_PATH.name
+        self.benefit_tables_path = index_dir / BENEFIT_TABLES_PATH.name
         self.embeddings_path = index_dir / EMBEDDINGS_PATH.name
         self.parent_embeddings_path = index_dir / PARENT_EMBEDDINGS_PATH.name
         self.manifest_path = index_dir / MANIFEST_PATH.name
 
         self.chunks: list[PolicyChunk] = []
         self.parents: dict[str, str] = {}
+        self.benefit_tables: list[dict] = []
         self.manifest: dict = {}
 
         # Child-level embeddings (legacy) and Parent-level embeddings (preferred, compact float16->float32)
@@ -286,6 +289,14 @@ class PolicyRAGIndex:
         else:
             self.parents = {}
 
+        self.benefit_tables = []
+        if self.benefit_tables_path.exists():
+            with self.benefit_tables_path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        self.benefit_tables.append(json.loads(line))
+
         if self.manifest_path.exists():
             with self.manifest_path.open("r", encoding="utf-8") as f:
                 self.manifest = json.load(f)
@@ -332,6 +343,7 @@ class PolicyRAGIndex:
 
         all_chunks: list[PolicyChunk] = []
         all_parents: dict[str, str] = {}
+        all_benefit_rows: list[dict] = []
         docs_meta: list[dict] = []
 
         for idx, pdf_path in enumerate(pdf_files):
@@ -344,13 +356,15 @@ class PolicyRAGIndex:
                         base + frac,
                     )
 
-            chunks, parents, meta = parse_policy_pdf(pdf_path, progress_callback=_page_cb)
+            chunks, parents, b_rows, meta = parse_policy_pdf(pdf_path, progress_callback=_page_cb)
             all_chunks.extend(chunks)
             all_parents.update(parents)
+            all_benefit_rows.extend(b_rows)
             docs_meta.append(meta)
 
         self.chunks = all_chunks
         self.parents = all_parents
+        self.benefit_tables = all_benefit_rows
         self.embeddings = None
         self.parent_embeddings = None
         self.parent_id_order = []
@@ -364,11 +378,16 @@ class PolicyRAGIndex:
         with self.parents_path.open("w", encoding="utf-8") as f:
             json.dump(self.parents, f, ensure_ascii=False)
 
+        with self.benefit_tables_path.open("w", encoding="utf-8") as f:
+            for row in self.benefit_tables:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
         self.manifest = {
-            "schema_version": 4,
+            "schema_version": 5,
             "documents": docs_meta,
             "total_chunks": len(self.chunks),
             "total_parents": len(self.parents),
+            "total_benefit_rows": len(self.benefit_tables),
             "total_pages": sum(d["total_pages"] for d in docs_meta),
             "total_table_pages": sum(d.get("table_pages", 0) for d in docs_meta),
             "has_embeddings": False,
@@ -765,3 +784,53 @@ class PolicyRAGIndex:
                     _try_add(sib, hit.score * 0.72, f"{c.article} 연관 조항")
 
         return hits + extras
+
+    def search_benefit_tables(
+        self,
+        query: str,
+        doc_filter: list[str] | None = None,
+        rider_filter: list[str] | None = None,
+        top_k: int = 5,
+    ) -> list[dict]:
+        """Search structured payout/deductible table rows by Korean token overlap."""
+        if not self.benefit_tables or not query:
+            return []
+
+        enriched = expand_domain_synonyms(query)
+        q_tokens = set(tokenize_korean(enriched))
+        if not q_tokens:
+            return []
+
+        doc_set = set(doc_filter) if doc_filter else None
+        rider_set = set(rider_filter) if rider_filter else None
+
+        scored: list[tuple[float, dict]] = []
+        for row in self.benefit_tables:
+            if doc_set and row.get("product_name") not in doc_set:
+                continue
+            if rider_set and row.get("rider_name") not in rider_set:
+                continue
+            blob = " ".join(
+                [
+                    row.get("product_name", ""),
+                    row.get("rider_name", ""),
+                    row.get("appendix_or_article", ""),
+                    row.get("benefit_name", ""),
+                    row.get("trigger_condition", ""),
+                    row.get("payout_raw", ""),
+                ]
+            )
+            r_tokens = set(tokenize_korean(blob))
+            overlap = len(q_tokens & r_tokens)
+            if overlap < 2:
+                continue
+            score = overlap / (len(q_tokens) ** 0.5)
+            # Slight preference for main contract payout/deductible rows unless a rider is explicitly specified
+            if not rider_set and ("주계약" in row.get("rider_name", "") or "보통약관" in row.get("rider_name", "")):
+                score *= 1.15
+            if row.get("payout_tiers") or row.get("table_type") == "DEDUCTIBLE_TABLE":
+                score *= 1.10
+            scored.append((score, row))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [r for _, r in scored[:top_k]]

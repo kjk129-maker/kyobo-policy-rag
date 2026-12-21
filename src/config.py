@@ -17,6 +17,7 @@ INDEX_DIR = DATA_DIR / "index"
 
 CHUNKS_PATH = INDEX_DIR / "chunks.json"
 PARENTS_PATH = INDEX_DIR / "parents.json"
+BENEFIT_TABLES_PATH = INDEX_DIR / "benefit_tables.jsonl"
 EMBEDDINGS_PATH = INDEX_DIR / "embeddings.npz"
 PARENT_EMBEDDINGS_PATH = INDEX_DIR / "parent_embeddings.npz"
 MANIFEST_PATH = INDEX_DIR / "manifest.json"
