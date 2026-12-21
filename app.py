@@ -118,7 +118,7 @@ def list_available_chat_models(api_key: str) -> list[str]:
 def load_rag_index() -> PolicyRAGIndex:
     idx = PolicyRAGIndex()
     loaded = idx.load()
-    needs_upgrade = loaded and idx.manifest.get("schema_version", 1) < 3
+    needs_upgrade = loaded and idx.manifest.get("schema_version", 1) < 4
     if (not loaded or needs_upgrade) and POLICIES_DIR.exists() and list(POLICIES_DIR.glob("*.pdf")):
         idx.build_chunks_from_dir(POLICIES_DIR)
     return idx
