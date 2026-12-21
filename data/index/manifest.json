@@ -1,0 +1,90 @@
+{
+  "schema_version": 5,
+  "documents": [
+    {
+      "doc_id": "edc963b4217deb7d",
+      "doc_name": "1000150 부전자전교육보험 00.05.01",
+      "file_name": "1000150_부전자전교육보험_00.05.01.pdf",
+      "file_size": 7611046,
+      "total_pages": 97,
+      "table_pages": 0,
+      "num_parents": 52,
+      "num_chunks": 159,
+      "num_benefit_rows": 0,
+      "num_riders": 6,
+      "toc_bookmarks": false
+    },
+    {
+      "doc_id": "c57a74dc06861ecf",
+      "doc_name": "1000633 21세기장수연금보험 94.01.01",
+      "file_name": "1000633_21세기장수연금보험_94.01.01.pdf",
+      "file_size": 7591241,
+      "total_pages": 76,
+      "table_pages": 0,
+      "num_parents": 25,
+      "num_chunks": 123,
+      "num_benefit_rows": 0,
+      "num_riders": 4,
+      "toc_bookmarks": false
+    },
+    {
+      "doc_id": "df699dbd79d4df52",
+      "doc_name": "1000670 미리보는내연금(무)교보변액연금보험 15.10.06",
+      "file_name": "1000670_미리보는내연금(무)교보변액연금보험_15.10.06.pdf",
+      "file_size": 3165926,
+      "total_pages": 607,
+      "table_pages": 41,
+      "num_parents": 510,
+      "num_chunks": 1212,
+      "num_benefit_rows": 25,
+      "num_riders": 17,
+      "toc_bookmarks": false
+    },
+    {
+      "doc_id": "456a527a70e086b3",
+      "doc_name": "1000670 미리보는내연금(무)교보변액연금보험Ⅱ 23.01.01",
+      "file_name": "1000670_미리보는내연금(무)교보변액연금보험Ⅱ_23.01.01.pdf",
+      "file_size": 6410788,
+      "total_pages": 469,
+      "table_pages": 70,
+      "num_parents": 434,
+      "num_chunks": 1041,
+      "num_benefit_rows": 11,
+      "num_riders": 18,
+      "toc_bookmarks": true
+    },
+    {
+      "doc_id": "0ee16e67225ee3a2",
+      "doc_name": "교보실손의료비보험(갱신형)Ⅲ 2107 4세대 24.01.01",
+      "file_name": "교보실손의료비보험(갱신형)Ⅲ_2107_4세대_24.01.01.pdf",
+      "file_size": 4650409,
+      "total_pages": 425,
+      "table_pages": 35,
+      "num_parents": 318,
+      "num_chunks": 848,
+      "num_benefit_rows": 63,
+      "num_riders": 12,
+      "toc_bookmarks": true
+    },
+    {
+      "doc_id": "b8047242aa5335dc",
+      "doc_name": "무배당 교보암보험(갱신형)Ⅲ 18.04.01",
+      "file_name": "무배당_교보암보험(갱신형)Ⅲ_18.04.01.pdf",
+      "file_size": 3631506,
+      "total_pages": 557,
+      "table_pages": 43,
+      "num_parents": 528,
+      "num_chunks": 1089,
+      "num_benefit_rows": 36,
+      "num_riders": 18,
+      "toc_bookmarks": false
+    }
+  ],
+  "total_chunks": 4472,
+  "total_parents": 1867,
+  "total_benefit_rows": 135,
+  "total_pages": 2231,
+  "total_table_pages": 189,
+  "has_embeddings": false,
+  "embed_model": null
+}
