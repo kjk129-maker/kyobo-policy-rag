@@ -118,7 +118,7 @@ def list_available_chat_models(api_key: str) -> list[str]:
 def load_rag_index() -> PolicyRAGIndex:
     idx = PolicyRAGIndex()
     loaded = idx.load()
-    needs_upgrade = loaded and idx.manifest.get("schema_version", 1) < 4
+    needs_upgrade = loaded and idx.manifest.get("schema_version", 1) < 5
     if (not loaded or needs_upgrade) and POLICIES_DIR.exists() and list(POLICIES_DIR.glob("*.pdf")):
         idx.build_chunks_from_dir(POLICIES_DIR)
     return idx
@@ -241,7 +241,7 @@ def main() -> None:
         )
 
         st.divider()
-        st.subheader("📚 인덱싱된 약관 (v2 정밀 파싱)")
+        st.subheader("📚 인덱싱된 약관 (v5 정밀·표 구조화)")
         if index.is_loaded:
             docs_meta = index.manifest.get("documents", [])
             for d in docs_meta:
@@ -255,6 +255,8 @@ def main() -> None:
                 + (" + Parent 벡터 Hybrid" if index.has_parent_embeddings else (" + Gemini 벡터 Hybrid" if index.has_embeddings else ""))
                 + " + Gemini Reranking"
             )
+            if index.benefit_tables:
+                st.caption(f"구조화 지급/공제표: ✅ {len(index.benefit_tables)}개 행 로드됨")
 
             selected_docs = st.multiselect(
                 "검색 대상 약관 필터 (비워두면 전체 검색)",
