@@ -147,6 +147,8 @@ class PolicyRAGIndex:
         self.bm25: BM25Okapi | None = None
         self._scoped_lookup: dict[tuple[str, str, str], PolicyChunk] = {}
         self._doc_lookup: dict[tuple[str, str], PolicyChunk] = {}
+        self._common_appendix_lookup: dict[tuple[str, str], PolicyChunk] = {}
+        self._main_rider_by_doc: dict[str, str] = {}
         self._rider_articles: dict[tuple[str, str], list[PolicyChunk]] = {}
 
     @property
@@ -195,6 +197,8 @@ class PolicyRAGIndex:
 
         self._scoped_lookup.clear()
         self._doc_lookup.clear()
+        self._common_appendix_lookup.clear()
+        self._main_rider_by_doc.clear()
         self._parent_to_first_chunk.clear()
         self._rider_articles.clear()
 
@@ -205,15 +209,62 @@ class PolicyRAGIndex:
                 self._parent_to_first_chunk[pid] = c
             if c.is_toc or not c.article_key:
                 continue
+            if c.section_type == "부록/법령":
+                continue
+
+            if c.doc_name not in self._main_rider_by_doc and (
+                "주계약" in c.rider_name or "보통약관" in c.rider_name
+            ):
+                self._main_rider_by_doc[c.doc_name] = c.rider_name
+
             sk = (c.doc_name, c.rider_name, c.article_key)
             if sk not in self._scoped_lookup:
                 self._scoped_lookup[sk] = c
+
             dk = (c.doc_name, c.article_key)
             if dk not in self._doc_lookup:
                 self._doc_lookup[dk] = c
+
+            if (c.article_key.startswith("별표") or c.article_key.startswith("별첨")) and (
+                "주계약" in c.rider_name
+                or "보통약관" in c.rider_name
+                or "공통 별첨" in c.rider_name
+                or "장해" in c.rider_name
+            ):
+                if dk not in self._common_appendix_lookup:
+                    self._common_appendix_lookup[dk] = c
+
             if pid not in seen_rider_pids:
                 seen_rider_pids.add(pid)
                 self._rider_articles.setdefault((c.doc_name, c.rider_name), []).append(c)
+
+    def resolve_reference(
+        self,
+        source_chunk: PolicyChunk,
+        ref_key: str,
+    ) -> tuple[PolicyChunk | None, str]:
+        """Resolve a cross-reference strictly within contract scope to prevent cross-rider or law collisions."""
+        if not ref_key or source_chunk.section_type == "부록/법령":
+            return None, ""
+
+        doc_name = source_chunk.doc_name
+        rider_name = source_chunk.rider_name
+
+        if ref_key.startswith("별표") or ref_key.startswith("별첨"):
+            target = self._scoped_lookup.get((doc_name, rider_name, ref_key))
+            if target is None:
+                target = self._common_appendix_lookup.get((doc_name, ref_key))
+            return target, "APPENDIX"
+
+        if ref_key.startswith("주계약:"):
+            art_key = ref_key.split(":", 1)[1]
+            main_r = self._main_rider_by_doc.get(doc_name, "주계약/보통약관")
+            target = self._scoped_lookup.get((doc_name, main_r, art_key))
+            return target, "MAIN_CONTRACT"
+
+        # Strictly same (doc_name, rider_name) — never fall back across riders or to external laws
+        target = self._scoped_lookup.get((doc_name, rider_name, ref_key))
+        return target, "ARTICLE"
 
     def get_parent_text(self, chunk: PolicyChunk) -> str:
         if chunk.parent_id and chunk.parent_id in self.parents:
@@ -314,7 +365,7 @@ class PolicyRAGIndex:
             json.dump(self.parents, f, ensure_ascii=False)
 
         self.manifest = {
-            "schema_version": 3,
+            "schema_version": 4,
             "documents": docs_meta,
             "total_chunks": len(self.chunks),
             "total_parents": len(self.parents),
@@ -618,6 +669,10 @@ class PolicyRAGIndex:
             # Domain weighting
             if chunk.is_toc:
                 score *= 0.25
+            elif chunk.section_type == "부록/법령":
+                score *= 0.35
+            elif chunk.section_type == "부록/안내":
+                score *= 0.75
             elif chunk.section_type == "약관 가이드/요약서":
                 score *= 0.85
             elif not wants_specific_rider and (
@@ -671,26 +726,24 @@ class PolicyRAGIndex:
             )
             return True
 
-        # Pass 1: Explicit cross-references (별표 N, 제N조) across top 6 hits
+        # Pass 1: Explicit cross-references (별표 N, 별첨, 주계약:제N조, 제N조) across top 6 hits
         for hit in hits[:6]:
             if len(extras) >= max_extra:
                 break
             c = hit.chunk
-            if not c.references:
+            if c.section_type == "부록/법령" or not c.references:
                 continue
             ordered_refs = sorted(
                 c.references,
-                key=lambda r: (0 if r.startswith("별표") else 1, r),
+                key=lambda r: (
+                    0 if (r.startswith("별표") or r.startswith("별첨")) else (1 if r.startswith("주계약:") else 2),
+                    r,
+                ),
             )
             for ref_key in ordered_refs:
                 if len(extras) >= max_extra:
                     break
-                if ref_key.startswith("별표"):
-                    target = self._doc_lookup.get((c.doc_name, ref_key))
-                else:
-                    target = self._scoped_lookup.get((c.doc_name, c.rider_name, ref_key))
-                    if target is None:
-                        target = self._doc_lookup.get((c.doc_name, ref_key))
+                target, _ref_type = self.resolve_reference(c, ref_key)
                 _try_add(target, hit.score * 0.78, f"{c.article} (p.{c.page_start}) → {ref_key}")
 
         # Pass 2: Companion clauses (짝 조항) in the same rider/contract
@@ -700,6 +753,8 @@ class PolicyRAGIndex:
             if len(extras) >= max_extra:
                 break
             c = hit.chunk
+            if c.section_type == "부록/법령":
+                continue
             if not any(k in c.article for k in ("지급사유", "보상내용", "진단확정", "정의")):
                 continue
             siblings = self._rider_articles.get((c.doc_name, c.rider_name), [])

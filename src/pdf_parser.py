@@ -40,16 +40,47 @@ def _is_real_article_heading(line: str, art_m: re.Match, prev_line: str) -> bool
 
     return True
 CHAPTER_RE = re.compile(r"^\s*(제\s*\d+\s*관[^\n]{0,55})", re.MULTILINE)
-APPENDIX_RE = re.compile(r"^\s*(【?\s*별\s*표\s*\d+(?:-\d+)?\s*】?[^\n]{0,65})", re.MULTILINE)
-RIDER_TITLE_RE = re.compile(
-    r"^\s*((?:\(?무(?:배당)?\)?[^\n]{1,50}(?:특별약관|특약)[^\n]{0,35}))",
-    re.MULTILINE,
+APPENDIX_HEADING_RE = re.compile(
+    r"^\s*([\(\[【〔<〈]\s*별\s*(?:표|첨)\s*(?:\d+(?:\s*[-~]\s*\d+)?)?\s*[\)\]】〕>〉])\s*(.*)$"
+)
+APPENDIX_SENTENCE_TAIL_RE = re.compile(
+    r"(?:에서\s*정한|에\s*따라|에\s*의한|에\s*따른|참조\)?|과\s*같이|와\s*같이|을\s*말합|라\s*합니|지급합니|계산합니|적용합니|의\s*규정)"
+)
+APPENDIX_PREV_MID_RE = re.compile(
+    r"(?:에\s*대하여|에\s*따라|에\s*의하여|중|및|또는|\[)\s*$"
+)
+APPENDIX_SKIP_NEXT_RE = re.compile(
+    r"^\s*(?:\||1\.|①|\(기준|\[기준|\(주\)|주\))"
+)
+SPACED_HANGUL_RE = re.compile(r"^(?:[가-힣]\s+){2,}[가-힣]$")
+
+RIDER_SINGLE_LINE_RE = re.compile(
+    r"^([가-힣A-Za-z0-9()\s·ㆍ,\-_ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+(?:특별약관|특약)(?:\([가-힣A-Za-z0-9,\s]+\))?(?:\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩI1-9]+(?:형)?)?)\s*약\s*관(?:\s*\([^)]+\))?[_\-\s]*$"
+)
+RIDER_TWO_LINE_TOP_RE = re.compile(
+    r"^([가-힣A-Za-z0-9()\s·ㆍ,\-_ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]*(?:특별약관|특약)(?:\([가-힣A-Za-z0-9,\s]+\))?(?:\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩI1-9]+(?:형)?)?)$"
+)
+RIDER_TWO_LINE_NEXT_RE = re.compile(
+    r"^(?:[ⅠⅡⅢⅣⅤ1-9]형\s*)?약\s*관(?:\s*\([^)]+\))?$"
+)
+RIDER_NOISE_RE = re.compile(
+    r"(?:이\s*특약|선택하여|에\s*따라|해지|준용|부가|체결|부활|납입최고|보험료|※|^\d+[.)]|^[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮]|^\[|^‘|^'|^\"|^•)"
 )
 TOC_DOTS_RE = re.compile(r"[…\.·]{5,}")
 
 # Cross-reference extraction regexes
-REF_APPENDIX_RE = re.compile(r"별\s*표\s*(\d+(?:-\d+)?)")
+REF_APPENDIX_RE = re.compile(r"별\s*표\s*(\d+(?:\s*[-~]\s*\d+)?)")
+REF_ATTACHMENT_RE = re.compile(r"별\s*첨(?:\s*(\d+))?")
 REF_ARTICLE_RE = re.compile(r"제\s*(\d+)\s*조(?:의\s*(\d+))?")
+EXTERNAL_LAW_CITATION_RE = re.compile(
+    r"(?:[「｢][^」｣\n]{2,65}(?:법|법\s*률|령|규\s*칙|고\s*시|기\s*준)[」｣]"
+    r"|[가-힣]{2,22}(?:법\s*률|기본법|특별법|예방법|보호법|관리법|제한법|세법|업법|상법|민법|형법)(?:\s*시행령|\s*시행규칙)?"
+    r"|시행령|시행규칙|동\s*법|같은\s*법|같은\s*영|같은\s*규칙|이\s*법)"
+    r"(?:\s*\([^)]{1,35}\))?"
+    r"\s*제\s*\d+\s*조(?:의\s*\d+)?(?:\s*\([^)]{1,55}\))?(?:\s*제\s*\d+\s*항)?"
+    r"(?:\s*(?:,|및|또는)\s*제\s*\d+\s*조(?:의\s*\d+)?(?:\s*\([^)]{1,55}\))?(?:\s*제\s*\d+\s*항)?)*"
+)
+EXTERNAL_LAW_NEAR_PREFIX_RE = re.compile(r"(?:[」｣]|동\s*법|같은\s*법|시행령|시행규칙)(?![^.]*다\.)")
 
 # Child chunk sizing (Parent-Child architecture)
 CHILD_MAX_CHARS = 580
@@ -101,13 +132,64 @@ def format_doc_name(pdf_path: Path) -> str:
     return pdf_path.stem.replace("_", " ").strip()
 
 
+def _normalize_appendix_badge(raw_badge: str) -> str:
+    """Normalize bracketed appendix badge like '( 별표 1 )' or '〔별표5〕' to '(별표 1)' or '(별첨)'."""
+    inner = re.sub(r"[\(\[【〔<〈\)\]】〕>〉\s]+", "", raw_badge)
+    m_app = re.fullmatch(r"별표(\d+(?:[-~]\d+)?)", inner)
+    if m_app:
+        return f"(별표 {m_app.group(1)})"
+    m_att = re.fullmatch(r"별첨(\d+)?", inner)
+    if m_att:
+        return f"(별첨 {m_att.group(1)})" if m_att.group(1) else "(별첨)"
+    return f"({inner})"
+
+
+def _collapse_spaced_hangul(text: str) -> str:
+    t = re.sub(r"\s+", " ", text).strip()
+    if SPACED_HANGUL_RE.fullmatch(t):
+        return t.replace(" ", "")
+    return t
+
+
+def _is_real_appendix_heading(
+    line: str,
+    app_m: re.Match,
+    prev_line: str,
+    next_line: str,
+    line_idx: int = 1,
+) -> bool:
+    """Distinguish a real standalone appendix heading like '(별표 1)' from an in-sentence citation."""
+    if TOC_DOTS_RE.search(line) or line.lstrip().startswith("|"):
+        return False
+
+    rest = app_m.group(2).strip()
+    if rest:
+        if len(rest) > 65:
+            return False
+        if APPENDIX_SENTENCE_TAIL_RE.search(rest):
+            return False
+        return True
+
+    # Standalone badge like "( 별표 1 )" at very top of page is always a real appendix heading
+    if line_idx == 0:
+        return True
+    if prev_line and APPENDIX_PREV_MID_RE.search(prev_line.strip()):
+        return False
+    if next_line and APPENDIX_SENTENCE_TAIL_RE.search(next_line.strip()):
+        return False
+    return True
+
+
 def normalize_article_key(article_title: str) -> str:
-    """Normalize article or appendix heading to canonical key like '제5조' or '별표3'."""
+    """Normalize article or appendix heading to canonical key like '제5조', '별표3', or '별첨'."""
     if not article_title:
         return ""
     m_app = REF_APPENDIX_RE.search(article_title)
     if m_app:
-        return f"별표{m_app.group(1)}"
+        return f"별표{re.sub(r'\\s+', '', m_app.group(1))}"
+    m_att = REF_ATTACHMENT_RE.search(article_title)
+    if m_att:
+        return f"별첨{m_att.group(1) or ''}"
     m_art = REF_ARTICLE_RE.search(article_title)
     if m_art:
         suffix = f"의{m_art.group(2)}" if m_art.group(2) else ""
@@ -115,22 +197,47 @@ def normalize_article_key(article_title: str) -> str:
     return ""
 
 
-def extract_references(text: str, self_key: str) -> list[str]:
-    """Extract normalized cross-references (별표N, 제N조) from clause text."""
+def extract_references(text: str, self_key: str, section_type: str = "") -> list[str]:
+    """Extract normalized cross-references (별표N, 별첨, 제N조, 주계약:제N조) masking external statutes."""
+    if not text or section_type in ("부록/법령", "목차"):
+        return []
+
     refs: list[str] = []
     seen: set[str] = set()
+
+    # 1) Appendix & attachment references
     for m in REF_APPENDIX_RE.finditer(text):
-        key = f"별표{m.group(1)}"
+        key = f"별표{re.sub(r'\\s+', '', m.group(1))}"
         if key != self_key and key not in seen:
             seen.add(key)
             refs.append(key)
-    for m in REF_ARTICLE_RE.finditer(text):
+    for m in REF_ATTACHMENT_RE.finditer(text):
+        key = f"별첨{m.group(1) or ''}"
+        if key != self_key and key not in seen:
+            seen.add(key)
+            refs.append(key)
+
+    # 2) Mask external statute citations on space-normalized text before scanning 제N조
+    flat = re.sub(r"\s+", " ", text)
+    masked = EXTERNAL_LAW_CITATION_RE.sub(lambda m: " " * len(m.group(0)), flat)
+
+    for m in REF_ARTICLE_RE.finditer(masked):
         suffix = f"의{m.group(2)}" if m.group(2) else ""
-        key = f"제{m.group(1)}조{suffix}"
-        if key != self_key and key not in seen:
-            seen.add(key)
-            refs.append(key)
-    return refs[:12]
+        art_key = f"제{m.group(1)}조{suffix}"
+        near_prefix = masked[max(0, m.start() - 32) : m.start()]
+        # Skip wrapped/table-interleaved external statute citations (e.g. "동법 [큰 금액] 제42조")
+        if EXTERNAL_LAW_NEAR_PREFIX_RE.search(near_prefix):
+            continue
+        prefix = masked[max(0, m.start() - 18) : m.start()]
+        if "주계약" in prefix or "보통약관" in prefix:
+            ref_key = f"주계약:{art_key}"
+        else:
+            ref_key = art_key
+        if ref_key != self_key and art_key != self_key and ref_key not in seen:
+            seen.add(ref_key)
+            refs.append(ref_key)
+
+    return refs[:16]
 
 
 def _cluster_coords(values: list[float], tol: float) -> list[float]:
@@ -496,9 +603,13 @@ def _build_toc_page_map(doc: pymupdf.Document) -> dict[int, dict]:
 
         next_pg = entries[idx + 1][2] if idx + 1 < len(entries) else len(doc) + 1
         rider = current_l2 or current_l1 or "주계약/보통약관"
-        if "별표" in rider or "별표" in title:
+        if "인용된 법령" in rider or "법령내용" in rider or "인용된 법령" in title or "법령내용" in title:
+            sec = "부록/법령"
+        elif "보험용어" in rider or "운용설명서" in rider or "보험용어" in title or "운용설명서" in title:
+            sec = "부록/안내"
+        elif "별표" in rider or "별첨" in rider or "장해 분류표" in rider or "장해분류표" in rider or "별표" in title or "별첨" in title:
             sec = "별표"
-        elif "특약" in rider:
+        elif "특약" in rider or "특별약관" in rider:
             sec = "특별약관"
         elif "가이드" in rider or "요약서" in rider:
             sec = "약관 가이드/요약서"
@@ -506,30 +617,96 @@ def _build_toc_page_map(doc: pymupdf.Document) -> dict[int, dict]:
             sec = "보통약관/주계약"
 
         for p in range(pg, min(next_pg, len(doc) + 1)):
-            page_map[p] = {"rider_name": rider[:60], "section_type": sec}
+            page_map[p] = {"rider_name": rider[:65], "section_type": sec}
 
     return page_map
 
 
-def _detect_rider_from_text(page_text: str, current_rider: str, current_section: str) -> tuple[str, str]:
-    head = page_text[:360]
+def _clean_rider_title(raw: str) -> str:
+    title = re.sub(r"\s+", " ", raw).strip()
+    title = re.sub(r"\s*약\s*관(?:\s*\([^)]+\))?[_\-\s]*$", "", title).strip()
+    title = re.sub(r"[_\-\s]+$", "", title).strip()
+    return title[:65]
+
+
+def _detect_rider_from_text(
+    page_text: str,
+    current_rider: str,
+    current_section: str,
+    page_num: int = 1,
+) -> tuple[str, str]:
+    head = page_text[:420]
+    raw_lines = [re.sub(r"\s+", " ", l).strip() for l in page_text.splitlines() if l.strip()]
+    top_lines = [l for l in raw_lines if not re.fullmatch(r"[-–—\s]*\d{1,4}[-–—\s]*", l)][:6]
+    top3_joined = " ".join(top_lines[:3])
+
+    # 1) Statute appendix ("[부록] 약관에서 인용된 법령내용") — only in back half of book (never front TOC/guide)
+    if (
+        page_num > 25
+        and ("약관에서 인용된 법령" in head or "아래 법령은 약관에서 인용된 법령" in head)
+        and not TOC_DOTS_RE.search(head[:200])
+    ):
+        return "약관에서 인용된 법령", "부록/법령"
+
+    # Once inside the statute appendix, keep classifying pages as 부록/법령 until a new glossary/guide
+    if current_section == "부록/법령":
+        if top_lines and any(k in top3_joined for k in ("보험용어 해설", "변액보험 운용설명서")):
+            return "부록/안내", "부록/안내"
+        return current_rider, current_section
+
+    # 2) Glossary / variable insurance guide — only after front-matter guide pages
+    if (
+        page_num > 25
+        and top_lines
+        and any(k in top3_joined for k in ("변액보험 운용설명서", "보험용어 해설"))
+        and not TOC_DOTS_RE.search(top3_joined)
+    ):
+        return "부록/안내", "부록/안내"
+
+    # 3) Policy guide / summary pages
     if _is_guide_or_summary(page_text):
         return "약관 가이드/요약서", "약관 가이드/요약서"
-    if APPENDIX_RE.search(head):
-        return current_rider, "별표"
 
-    # Detect explicit rider start pages (e.g., "무배당 고액치료비암보장특약(갱신형) 약관")
-    m_rider = RIDER_TITLE_RE.search(head)
-    if m_rider and ("제1관" in head or "제1조" in head or "목 차" in head or "약관" in m_rider.group(1)):
-        rider_title = re.sub(r"\s+", " ", m_rider.group(1)).strip()
-        rider_title = re.sub(r"\s*약관\s*$", "", rider_title).strip()
-        if len(rider_title) >= 4:
-            return rider_title[:60], "특별약관"
+    # 4) Common attachment "( 별첨 ) 장해분류표"
+    if re.search(r"[\(\[【〔]\s*별\s*첨\s*[\)\]】〕]", top3_joined) and "장해분류표" in top3_joined.replace(" ", ""):
+        return "공통 별첨(장해분류표)", "별표"
 
-    if ("보통약관" in head or "주계약" in head[:120]) and ("제1관" in head or "제1조" in head):
+    # 5) Single-line rider cover/opening heading (works with or without 무배당/(무))
+    for line in top_lines[:3]:
+        if len(line) > 72 or TOC_DOTS_RE.search(line) or RIDER_NOISE_RE.search(line):
+            continue
+        m_single = RIDER_SINGLE_LINE_RE.match(line)
+        if m_single:
+            title = _clean_rider_title(m_single.group(1))
+            if len(title) >= 4 and ("특약" in title or "특별약관" in title):
+                return title, "특별약관"
+
+    # 6) Two-line rider cover/opening heading (e.g., "<특약명>\n약관" or "<특약명>\n3형 약관")
+    for i in range(min(3, len(top_lines) - 1)):
+        l1 = top_lines[i]
+        l2 = top_lines[i + 1]
+        if len(l1) > 65 or TOC_DOTS_RE.search(l1) or RIDER_NOISE_RE.search(l1):
+            continue
+        if RIDER_TWO_LINE_TOP_RE.match(l1) and RIDER_TWO_LINE_NEXT_RE.match(l2):
+            m_form = re.match(r"^([ⅠⅡⅢⅣⅤ1-9]형)\s*", l2)
+            form_suffix = f" {m_form.group(1)}" if m_form else ""
+            title = _clean_rider_title(l1 + form_suffix)
+            if len(title) >= 4:
+                return title, "특별약관"
+
+    # 7) Cover sentence "이 특약의 약관은 ..." paired with a top line mentioning 특약
+    if "이 특약의 약관은" in head:
+        for line in top_lines[:3]:
+            if ("특약" in line or "특별약관" in line) and len(line) <= 65 and not RIDER_NOISE_RE.search(line) and not TOC_DOTS_RE.search(line):
+                title = _clean_rider_title(line)
+                if len(title) >= 4:
+                    return title, "특별약관"
+
+    # 8) Transition out of guide/summary/intro into main contract (DO NOT use "주계약" in head[:120]!)
+    if current_section in ("약관 가이드/요약서", "부록/안내") and ("제1관" in head or "제1조" in head) and "특약" not in top3_joined:
         return "주계약/보통약관", "보통약관/주계약"
 
-    if current_section == "약관 가이드/요약서" and ("제1관" in head or "제1조" in head):
+    if "보통약관" in head[:160] and ("제1관" in head or "제1조" in head) and "특약" not in top3_joined:
         return "주계약/보통약관", "보통약관/주계약"
 
     return current_rider, current_section
@@ -613,17 +790,9 @@ def parse_policy_pdf(
         if not cleaned or len(cleaned) < 20:
             continue
 
-        # Update rider & section hierarchy (PDF TOC bookmarks take priority when present)
-        if page_num in toc_map:
-            current_rider = toc_map[page_num]["rider_name"]
-            current_section = toc_map[page_num]["section_type"]
-        else:
-            current_rider, current_section = _detect_rider_from_text(
-                cleaned, current_rider, current_section
-            )
-
         is_toc = _is_toc_like(cleaned)
         if is_toc:
+            # Do not let TOC pages overwrite current_rider/current_section
             blocks.append(
                 {
                     "rider_name": current_rider,
@@ -638,6 +807,26 @@ def parse_policy_pdf(
                 }
             )
             continue
+
+        # Update rider & section hierarchy (PDF TOC bookmarks take priority when present)
+        prev_rider = current_rider
+        if page_num in toc_map:
+            new_rider = toc_map[page_num]["rider_name"]
+            new_sec = toc_map[page_num]["section_type"]
+            if new_rider == prev_rider and current_section == "별표" and new_sec not in ("부록/법령", "부록/안내", "약관 가이드/요약서"):
+                current_section = "별표"
+            else:
+                current_rider = new_rider
+                current_section = new_sec
+        else:
+            current_rider, current_section = _detect_rider_from_text(
+                cleaned, current_rider, current_section, page_num=page_num
+            )
+
+        # Reset chapter/article boundary whenever switching to a new rider/section
+        if current_rider != prev_rider:
+            current_chapter = ""
+            current_article = "약관 표지/안내"
 
         if _is_guide_or_summary(cleaned):
             current_section = "약관 가이드/요약서"
@@ -697,18 +886,41 @@ def parse_policy_pdf(
             buffer = []
 
         prev_nonempty_line = ""
-        for line in lines:
+        for line_idx, line in enumerate(lines):
+            # Peek next 1-2 non-empty lines for standalone appendix titles
+            next_nonempty_line = ""
+            for j in range(line_idx + 1, len(lines)):
+                cand = lines[j].strip()
+                if cand:
+                    next_nonempty_line = cand
+                    break
+
             chap_m = CHAPTER_RE.match(line)
-            if chap_m and len(line) <= 65:
+            if chap_m and len(line) <= 65 and current_section != "부록/법령":
                 current_chapter = re.sub(r"\s+", " ", chap_m.group(1)).strip()
 
-            app_m = APPENDIX_RE.match(line)
+            app_m = APPENDIX_HEADING_RE.match(line) if current_section != "부록/법령" else None
             art_m = ARTICLE_RE.match(line) if not app_m else None
 
-            if app_m and len(line) <= 75:
+            if app_m and _is_real_appendix_heading(
+                line, app_m, prev_nonempty_line, next_nonempty_line, line_idx=line_idx
+            ):
                 flush_buffer()
+                badge = _normalize_appendix_badge(app_m.group(1))
+                rest = _collapse_spaced_hangul(app_m.group(2)) if app_m.group(2).strip() else ""
+                if not rest and next_nonempty_line:
+                    if (
+                        len(next_nonempty_line) <= 65
+                        and not ARTICLE_RE.match(next_nonempty_line)
+                        and not APPENDIX_HEADING_RE.match(next_nonempty_line)
+                        and not CHAPTER_RE.match(next_nonempty_line)
+                        and not TOC_DOTS_RE.search(next_nonempty_line)
+                        and not APPENDIX_SKIP_NEXT_RE.match(next_nonempty_line)
+                    ):
+                        rest = _collapse_spaced_hangul(next_nonempty_line)
+                title_str = f"{badge} {rest}".strip() if rest else badge
                 current_section = "별표"
-                current_article = re.sub(r"\s+", " ", app_m.group(1)).strip()
+                current_article = title_str[:80]
                 buf_rider = current_rider
                 buf_section = current_section
                 buf_chapter = current_chapter
@@ -716,6 +928,10 @@ def parse_policy_pdf(
                 buffer.append(line)
             elif art_m and _is_real_article_heading(line, art_m, prev_nonempty_line):
                 flush_buffer()
+                if current_section == "별표":
+                    # Stay in 별표 if inside common attachment, otherwise switch back when real policy article starts
+                    if "별첨" not in current_rider and "장해분류표" not in current_rider:
+                        current_section = "특별약관" if "특약" in current_rider else "보통약관/주계약"
                 current_article = re.sub(r"\s+", " ", art_m.group(1)).strip()
                 buf_rider = current_rider
                 buf_section = current_section
@@ -748,6 +964,8 @@ def parse_policy_pdf(
         parents[parent_id] = raw_parent[:PARENT_MAX_CHARS]
 
         article_key = normalize_article_key(blk["article"])
+        # Extract references on the FULL parent text so child chunk boundaries never sever a law name from 제N조
+        parent_refs = extract_references(raw_parent, article_key, section_type=blk["section_type"])
         page_label = (
             f"p.{blk['page_start']}"
             if blk["page_start"] == blk["page_end"]
@@ -761,7 +979,10 @@ def parse_policy_pdf(
             header = (
                 f"[{doc_name} > {blk['rider_name']} > {blk['article']}{part_tag} | {page_label}]"
             )
-            refs = extract_references(seg, article_key)
+            seg_raw_refs = extract_references(seg, article_key, section_type=blk["section_type"])
+            # Keep only references that survive full-parent external-law masking
+            parent_ref_set = set(parent_refs)
+            refs = [r for r in seg_raw_refs if r in parent_ref_set]
             chunks.append(
                 PolicyChunk(
                     chunk_id=f"{doc_id}_{chunk_seq:05d}",
