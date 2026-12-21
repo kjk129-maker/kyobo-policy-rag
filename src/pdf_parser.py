@@ -21,17 +21,27 @@ ARTICLE_RE = re.compile(
     re.MULTILINE,
 )
 ARTICLE_OPEN_PAREN_RE = re.compile(r"^\s*제\s*\d+\s*조(?:의\s*\d+)?\s*\(")
+ARTICLE_OCR_MIXED_RE = re.compile(
+    r"^\s*(제\s*\d+\s*조(?:의\s*\d+)?\s*[\(\[]\s*[^\(\)\[\]\n]{1,95}\s*[\)\]])\s*$"
+)
 LEGAL_LAW_END_RE = re.compile(r"(?:법|령|규칙|고시|조례|기준)[」』'\"\)\s]*$|동법\s*$")
 
 
 def _try_match_wrapped_article(lines: list[str], line_idx: int, prev_line: str) -> tuple[str | None, int]:
     """Match a 2-3 line wrapped article heading with balanced (possibly nested) parentheses."""
     line = lines[line_idx].strip()
-    if not ARTICLE_OPEN_PAREN_RE.match(line):
-        return None, 0
     if TOC_DOTS_RE.search(line) or line.lstrip().startswith("|"):
         return None, 0
     if prev_line and LEGAL_LAW_END_RE.search(prev_line.strip()):
+        return None, 0
+
+    # Single-line OCR bracket mismatch (e.g., "제9조 (질병의 범위 및 입원의 정의와 장소]")
+    m_ocr = ARTICLE_OCR_MIXED_RE.match(line)
+    if m_ocr:
+        norm = re.sub(r"\s+", " ", m_ocr.group(1)).strip()
+        return norm.replace("[", "(").replace("]", ")"), 0
+
+    if not ARTICLE_OPEN_PAREN_RE.match(line):
         return None, 0
     if line.count("(") <= line.count(")"):
         return None, 0

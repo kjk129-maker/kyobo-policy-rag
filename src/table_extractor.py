@@ -15,6 +15,20 @@ DEDUCT_START_RE = re.compile(r"^\s*(?:1\s*회\s*당\s*)?[0-9,]+\s*(?:만|천)\s*
 KEY_TABLE_TITLE_MARKERS = (
     "보험금 지급기준표",
     "보험금지급기준표",
+    "보험금등 지급예시",
+    "보험금등지급예시",
+    "지급예시",
+    "정액형 1종",
+    "정액형1종",
+    "정액형 2종",
+    "정액형2종",
+    "체증형 1종",
+    "체증형1종",
+    "세증형1종",
+    "체증형 2종",
+    "체증형2종",
+    "신체의 제관절 정상각도",
+    "정상각도",
     "통원항목별 공제금액",
     "통원항목별공제금액",
     "3대 비급여",
@@ -24,10 +38,16 @@ KEY_TABLE_TITLE_MARKERS = (
 )
 KEY_TABLE_VALUE_MARKERS = (
     "지급금액",
+    "지급액",
+    "지 급 액",
+    "급여명",
+    "급 여 명",
     "지급사유",
     "공제금액",
     "보상금액",
     "자기부담금",
+    "생존연금",
+    "정상각도",
     "만원",
 )
 
@@ -38,7 +58,12 @@ def is_key_benefit_table_page(raw_text: str) -> bool:
         return False
     if len(TOC_DOTS_RE.findall(raw_text)) >= 4:
         return False
+    if len(re.findall(r"[…\.·]{2,}\s*\d+", raw_text)) >= 3:
+        return False
     compact = raw_text.replace("\n", " ")
+    head_nospace = re.sub(r"\s+", "", compact[:60])
+    if "목차" in head_nospace or "차례" in head_nospace:
+        return False
     if not any(m in compact for m in KEY_TABLE_TITLE_MARKERS):
         return False
     return any(v in compact for v in KEY_TABLE_VALUE_MARKERS)
@@ -147,7 +172,24 @@ def _project_rows_with_y(
 
 
 def _find_header_row_idx(raw_rows: list[list[Any]]) -> int:
-    hdr_kws = ("구분", "구 분", "항목", "항 목", "지급사유", "지 급 사 유", "지급금액", "지 급 금 액", "공제금액", "보상금액")
+    hdr_kws = (
+        "구분",
+        "구 분",
+        "항목",
+        "항 목",
+        "급여명",
+        "급 여 명",
+        "지급사유",
+        "지 급 사 유",
+        "지급금액",
+        "지 급 금 액",
+        "지급액",
+        "지 급 액",
+        "생존연금",
+        "정상각도",
+        "공제금액",
+        "보상금액",
+    )
     best_idx = 0
     best_score = -1
     for idx, r in enumerate(raw_rows[:12]):
@@ -285,9 +327,16 @@ def _rows_to_markdown(headers: list[str], rows: list[list[str]]) -> str:
 
 def _classify_table_type(headers: list[str], raw_text: str) -> str:
     h_str = " ".join(headers).replace(" ", "")
-    if "공제금액" in h_str or "통원항목별공제금액" in raw_text.replace(" ", ""):
+    t_str = raw_text.replace(" ", "")
+    if "공제금액" in h_str or "통원항목별공제금액" in t_str:
         return "DEDUCTIBLE_TABLE"
-    if "지급금액" in h_str or "지급기준표" in raw_text.replace(" ", ""):
+    if (
+        "지급금액" in h_str
+        or "지급액" in h_str
+        or "급여명" in h_str
+        or "지급기준표" in t_str
+        or "지급예시" in t_str
+    ):
         return "PAYOUT_TABLE"
     return "COVERAGE_TABLE"
 
